@@ -10,7 +10,9 @@ momenta in units of the reduced mass mu, angular momenta in units of M * mu,
 with G = c = 1.
 """
 
+from fractions import Fraction
 from functools import cached_property
+from math import comb, factorial
 
 import sympy as sp
 
@@ -178,47 +180,157 @@ def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
     return [newtonian, first, second, third, fourth][: order + 1]
 
 
-def nonlocal_coefficients(nu="nu"):
-    """Contribution of the 4PN nonlocal-in-time Hamiltonian to the potentials.
+def _multiply(a, b, n):
+    """Product of two series in e and exp(i E), through order e^n.
 
-    It cannot be obtained with a canonical transformation. The values, from
-    arXiv:1502.07245 with a unit scale s, come from matching
-    orbit-averaged Hamiltonians in a small-eccentricity expansion: Q contains
-    further terms, starting at p_r^8.
+    Series are ``{(power of e, power of exp(i E)): coefficient}`` dictionaries.
+    """
+    out = {}
+    for (i, p), c in a.items():
+        for (j, q), d in b.items():
+            if i + j <= n:
+                out[i + j, p + q] = out.get((i + j, p + q), 0) + c * d
+    return out
+
+
+def _sum_powers(a, coefficients, n):
+    """Series of sum_k c_k a^k, where a is of order e."""
+    out, power = {}, {(0, 0): Fraction(1)}
+    for c in coefficients:
+        for key, value in power.items():
+            out[key] = out.get(key, 0) + c * value
+        power = _multiply(power, a, n)
+    return out
+
+
+def _harmonic(a, p, n):
+    """Coefficients of e^0, ..., e^n in the harmonic p of a series."""
+    return [a.get((i, p), Fraction(0)) for i in range(n + 1)]
+
+
+def nonlocal_coefficients(nu="nu", max_power=6):
+    r"""Contribution of the 4PN nonlocal-in-time Hamiltonian to the potentials.
+
+    The nonlocal Hamiltonian cannot be mapped with a canonical transformation.
+    Following arXiv:1502.07245, its average over a Newtonian orbit,
+
+    .. math::
+
+        \frac{4 \nu}{5} \sum_{p > 0} (p n)^6 |I_p|^2
+        \left[\ln(2 p n s) + \gamma_E\right],
+
+    with :math:`n` the mean motion and :math:`I_p` the harmonics of the
+    quadrupole moment, is matched to that of the corrections to A, D and Q, as a
+    series in the eccentricity. The scale s is set to one, as in
+    :func:`adm_hamiltonian`. The result holds for bound orbits only.
 
     Parameters
     ----------
     nu : str or sympy.Symbol, optional
         Symmetric mass ratio.
+    max_power : int, optional
+        Highest power of p_r in Q: an even number, at least 4. The result is
+        accurate through the same power of the eccentricity. Default is 6, as
+        in the reference.
 
     Returns
     -------
     dict[str, sympy.Expr]
         Corrections to :attr:`EOB.coefficients`.
     """
+    if max_power < 4 or max_power % 2:
+        raise ValueError("The highest power of p_r must be even, and at least 4.")
     nu = sp.Symbol(nu) if isinstance(nu, str) else nu
-    R, log = sp.Rational, sp.log
-    # The paper expands 1 / D rather than D, hence the signs of d4
-    return {
-        "a5": R(128, 5) * (sp.EulerGamma + 2 * log(2)) * nu,
-        "a5_log": R(192, 5) * nu,
-        "d4": -nu
-        * (
-            -R(864, 5)
-            + R(1184, 15) * sp.EulerGamma
-            - R(6496, 15) * log(2)
-            + R(2916, 5) * log(3)
-        ),
-        "d4_log": -R(592, 5) * nu,
-        "q_4_3": nu * (-R(5608, 15) + R(496256, 45) * log(2) - R(33048, 5) * log(3)),
-        "q_6_2": nu
-        * (
-            -R(4108, 15)
-            - R(2358912, 25) * log(2)
-            + R(1399437, 50) * log(3)
-            + R(390625, 18) * log(5)
-        ),
+    n, half = max_power, Fraction(1, 2)
+
+    # Newtonian ellipse with a = 1 and eccentric anomaly E. The mean anomaly is
+    # E - e sin(E), with dl = r dE, and i sin(E) is used to have real numbers
+    e_cos = {(1, 1): half, (1, -1): half}
+    i_sin = {(0, 1): half, (0, -1): -half}
+    sin2 = {key: -c for key, c in _multiply(i_sin, i_sin, n).items()}
+    r = {(0, 0): Fraction(1), (1, 1): -half, (1, -1): -half}
+    log_r = _sum_powers(e_cos, [0] + [Fraction(-1, k) for k in range(1, n + 1)], n)
+
+    def average(k, log=False):
+        """Average of p_r^(2 k) u^(5 - k), with p_r = e sin(E) / r."""
+        power = k + 4  # of 1 / r, including dl = r dE
+        binomials = [comb(power + i - 1, i) for i in range(n + 1)]
+        integrand = _sum_powers(e_cos, binomials, n)
+        for _ in range(k):
+            integrand = _multiply(integrand, sin2, n)
+        if log:
+            integrand = _multiply(integrand, log_r, n)
+        return ([Fraction(0)] * (2 * k) + _harmonic(integrand, 0, n))[: n + 1]
+
+    averages = [average(k) for k in range(n // 2 + 1)]
+
+    def match(series):
+        """Combination of the averages that is equal to a series in e^2."""
+        out = []
+        for k, basis in enumerate(averages):
+            out.append(series[2 * k] / basis[2 * k])
+            series = [a - out[-1] * b for a, b in zip(series, basis)]
+        return out
+
+    # Harmonics of the quadrupole, x = cos(E) - e and y = sqrt(1 - e^2) sin(E)
+    x = {(0, 1): half, (0, -1): half, (1, 0): Fraction(-1)}
+    one_minus_e2 = {(0, 0): Fraction(1), (2, 0): Fraction(-1)}
+    xx, xy = _multiply(x, x, n), _multiply(x, i_sin, n)
+    yy, rr = _multiply(sin2, one_minus_e2, n), _multiply(r, r, n)
+    power_spectrum = {}
+    for p in range(1, n // 2 + 3):  # the others are of higher order
+        phase = {(1, 1): half * p, (1, -1): -half * p}
+        weight = _sum_powers(
+            phase, [Fraction(1, factorial(k)) for k in range(n + 1)], n
+        )
+        weight = _multiply(weight, r, n)
+        squares = []
+        for component in (xx, yy, xy, rr):
+            harmonic = _harmonic(_multiply(component, weight, n), p, n)
+            harmonic = {(i, 0): c for i, c in enumerate(harmonic) if c}
+            squares.append(_multiply(harmonic, harmonic, n))
+        squares[2] = _multiply(squares[2], one_minus_e2, n)
+        xx2, yy2, xy2, rr2 = (_harmonic(square, 0, n) for square in squares)
+        power_spectrum[p] = [
+            p**6 * (a + b + 2 * c - d / 3) for a, b, c, d in zip(xx2, yy2, xy2, rr2)
+        ]
+
+    def total(weights):
+        """Sum over harmonics, times 8 / 5 as H_eff is half of the corrections."""
+        return [
+            Fraction(8, 5) * sum(weights[p] * s[i] for p, s in power_spectrum.items())
+            for i in range(n + 1)
+        ]
+
+    # ln(n) = -3/2 ln(a) fixes the logarithms, which only appear in A and D
+    unit = dict.fromkeys(power_spectrum, 1)
+    logs = [-Fraction(3, 2) * c for c in match(total(unit))]
+    assert not any(logs[2:])
+    from_logs = [
+        -logs[0] * a - logs[1] * d for a, d in zip(average(0, True), average(1, True))
+    ]
+    pieces = [(sp.Integer(1), match(from_logs)), (sp.EulerGamma, match(total(unit)))]
+    exponents = {p: sp.factorint(2 * p) for p in power_spectrum}
+    for prime in sorted(set().union(*exponents.values())):
+        weights = {p: factors.get(prime, 0) for p, factors in exponents.items()}
+        pieces.append((sp.log(prime), match(total(weights))))
+
+    def rational(c):
+        return sp.Rational(c.numerator, c.denominator)
+
+    values = [
+        nu * sp.Add(*[rational(c[k]) * constant for constant, c in pieces])
+        for k in range(n // 2 + 1)
+    ]
+    # The matching gives the expansion of 1 / D, and logarithms of r = 1 / u
+    out = {
+        "a5": values[0],
+        "a5_log": -rational(logs[0]) * nu,
+        "d4": -values[1],
+        "d4_log": rational(logs[1]) * nu,
     }
+    out.update({f"q_{2 * k}_{5 - k}": values[k] for k in range(2, n // 2 + 1)})
+    return out
 
 
 # PN series are lists of coefficients of 1/c^0, 1/c^2, ... Their coefficients
@@ -268,9 +380,9 @@ class EOB:
     The arbitrariness in the map is fixed as usual: D has no term linear in u,
     and Q (which starts at 3PN) depends on the radial momentum only.
 
-    At 4PN, the Hamiltonian has a nonlocal-in-time part due to tails. Only the
-    local one is mapped here; the effect of the other on the potentials is
-    taken from the literature, see :func:`nonlocal_coefficients`.
+    At 4PN, the Hamiltonian has a nonlocal-in-time part due to tails. It is
+    included as an expansion in the eccentricity, valid for bound orbits, see
+    :func:`nonlocal_coefficients`.
 
     Parameters
     ----------
@@ -287,6 +399,8 @@ class EOB:
         Whether to add the 4PN nonlocal contributions to the default
         Hamiltonian. Without them, the 4PN coefficients depend on an arbitrary
         scale, which is set to one. Default is True.
+    nonlocal_power : int, optional
+        Highest power of p_r in the nonlocal contributions to Q. Default is 6.
 
     Examples
     --------
@@ -296,12 +410,20 @@ class EOB:
     >>> eob.circular_energy("x")            # PN-expanded binding energy
     """
 
-    def __init__(self, order=2, nu="nu", hamiltonian=None, include_nonlocal=True):
+    def __init__(
+        self,
+        order=2,
+        nu="nu",
+        hamiltonian=None,
+        include_nonlocal=True,
+        nonlocal_power=6,
+    ):
         self.nu = sp.Symbol(nu) if isinstance(nu, str) else nu
         if not isinstance(order, int) or order < 0:
             raise ValueError("The PN order must be a non-negative integer.")
         self.order = order
         self.include_nonlocal = include_nonlocal and hamiltonian is None and order > 3
+        self.nonlocal_power = nonlocal_power
         if hamiltonian is None:
             hamiltonian = adm_hamiltonian(order, nu=self.nu)
         if len(hamiltonian) <= order:
@@ -341,8 +463,9 @@ class EOB:
         for n in range(1, self.order + 1):
             known.update(self._match(n, known))
         if self.include_nonlocal:
-            for name, value in nonlocal_coefficients(self.nu).items():
-                known[name] = known[name] + value
+            corrections = nonlocal_coefficients(self.nu, self.nonlocal_power)
+            for name, value in corrections.items():
+                known[name] = known.get(name, sp.Integer(0)) + value
         return known
 
     def _match(self, n, known):
@@ -551,9 +674,11 @@ class EOB:
         """Non-geodesic term Q(u, p_r), which vanishes below 3PN."""
         u, p_r = (sp.Symbol(s) if isinstance(s, str) else s for s in (u, p_r))
         expr = sp.Integer(0)
-        for n in range(3, self.order + 1):
-            for i, j in self._q_terms(n):
-                expr += self._coefficient(f"q_{i}_{j}", sp.log(u)) * p_r**i * u**j
+        terms = [t for n in range(3, self.order + 1) for t in self._q_terms(n)]
+        if self.include_nonlocal:
+            terms += [(i, 5 - i // 2) for i in range(8, self.nonlocal_power + 1, 2)]
+        for i, j in terms:
+            expr += self._coefficient(f"q_{i}_{j}", sp.log(u)) * p_r**i * u**j
         return AnalyticExpression(expr)
 
     def effective_hamiltonian(self, u="u", p_r="p_r", p_phi="p_phi", A=None, D=None):

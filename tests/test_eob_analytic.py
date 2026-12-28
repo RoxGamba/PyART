@@ -19,7 +19,7 @@ from PyART.analytic import (
     tail_factor_squared,
     tail_series,
 )
-from PyART.analytic.eob import adm_hamiltonian
+from PyART.analytic.eob import adm_hamiltonian, nonlocal_coefficients
 
 R = sp.Rational
 nu, x, u = sp.symbols("nu x u")
@@ -187,6 +187,48 @@ def test_mapping_4pn_local():
     }
     for name, value in expected.items():
         assert is_zero(local[name] - value), name
+
+
+def test_nonlocal_coefficients():
+    """arXiv:1502.07245, and arXiv:2007.11239 for the p_r^8 term."""
+    log, gamma = sp.log, sp.EulerGamma
+    expected = {
+        "a5": R(128, 5) * (gamma + 2 * log(2)),
+        "a5_log": R(192, 5),
+        "d4": R(864, 5)
+        - R(1184, 15) * gamma
+        + R(6496, 15) * log(2)
+        - R(2916, 5) * log(3),
+        "d4_log": -R(592, 5),
+        "q_4_3": -R(5608, 15) + R(496256, 45) * log(2) - R(33048, 5) * log(3),
+        "q_6_2": -R(4108, 15)
+        - R(2358912, 25) * log(2)
+        + R(1399437, 50) * log(3)
+        + R(390625, 18) * log(5),
+        "q_8_1": -R(35772, 175)
+        + R(21668992, 45) * log(2)
+        + R(6591861, 350) * log(3)
+        - R(27734375, 126) * log(5),
+    }
+    got = nonlocal_coefficients(nu, max_power=8)
+    assert set(got) == set(expected)
+    for name, value in expected.items():
+        assert is_zero(got[name] - nu * value), name
+    # Lower orders do not depend on where the expansion stops
+    lower = nonlocal_coefficients(nu)
+    assert "q_8_1" not in lower
+    assert all(is_zero(got[name] - value) for name, value in lower.items())
+    with pytest.raises(ValueError, match="must be even"):
+        nonlocal_coefficients(nu, max_power=5)
+
+
+def test_nonlocal_power_enters_q(eob_4pn):
+    p_r = sp.Symbol("p_r")
+    extended = EOB(order=4, nonlocal_power=10)
+    difference = sp.expand(extended.Q().expr - eob_4pn.Q().expr)
+    expected = extended.coefficients["q_8_1"] * u * p_r**8
+    expected += extended.coefficients["q_10_0"] * p_r**10
+    assert is_zero(difference - expected)
 
 
 def test_4pn_potential_and_circular_invariants(eob_4pn, pnpedia):
