@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 import sympy as sp
 
+from .expr import AnalyticExpression, _resolve_symbol
+
 
 def build_quantity_key(root: str, file_name: str, base_root: str) -> str:
     """Build a normalized lookup key for a catalog quantity file.
@@ -188,9 +190,12 @@ class AnalyticCatalog:
     ----------
     path : str
         Absolute path to the catalog.
+    unit_symbols : tuple[str, ...]
+        Names of the symbols that carry the units of the catalog.
     """
 
     structure_name = "analytic catalog"
+    unit_symbols: tuple[str, ...] = ()
 
     def __init__(self, path: str):
         """Store the catalog path and initialize lookup state.
@@ -277,7 +282,15 @@ class AnalyticCatalog:
         """
         return self.get_entry(name=name, path=path)["metadata"]
 
-    def get_pn_quantity(self, name=None, path=None, order=None, variable="x"):
+    def get_pn_quantity(
+        self,
+        name=None,
+        path=None,
+        order=None,
+        variable="x",
+        geometric_units=False,
+        rename=None,
+    ):
         """Return a catalog quantity as an analytic expression wrapper.
 
         When ``order`` is provided, the returned quantity is truncated
@@ -295,25 +308,30 @@ class AnalyticCatalog:
             Variable used for PN order counting. When the selected variable
             is not present and the quantity has exactly one variable, that
             variable is inferred automatically.
+        geometric_units : bool, optional
+            If True, set to one the constants that carry the units of the
+            catalog (for PNPedia: ``G``, ``c`` and the total mass ``m``).
+            Default is False.
+        rename : dict or None, optional
+            Symbols to use in place of those of the catalog, e.g.
+            ``{"nu": eta, "x": Symbol("x", positive=True)}``. Keys are names
+            or symbols. When ``x`` is renamed, ``variable`` is its new name.
 
         Returns
         -------
         AnalyticExpression
             Parsed BHPT series wrapped for symbolic and numerical use.
         """
-        if isinstance(variable, str):
-            x_symbol = sp.symbols(variable)
-        elif isinstance(variable, sp.Symbol):
-            x_symbol = variable
-        else:
+        if not isinstance(variable, (str, sp.Symbol)):
             raise ValueError("Variable must be a string or a SymPy symbol.")
 
         quantity = self.get_entry(name=name, path=path)["quantity"]
+        quantity = self._convert_symbols(quantity, geometric_units, rename)
         if order is None:
             return quantity
 
         quantity_vars = tuple(getattr(quantity, "var", tuple()))
-        truncate_var = x_symbol
+        truncate_var = _resolve_symbol(variable, quantity.expr)
         if truncate_var not in quantity_vars:
             if len(quantity_vars) == 1:
                 truncate_var = quantity_vars[0]
@@ -332,6 +350,47 @@ class AnalyticCatalog:
         max_order, pn_span = quantity.pn_order(truncate_var)
         target_order = max_order - pn_span + sp.sympify(order)
         return quantity.truncate(truncate_var, target_order)
+
+    def _convert_symbols(self, quantity, geometric_units=False, rename=None):
+        """Apply unit and naming conventions to a catalog quantity.
+
+        Parameters
+        ----------
+        quantity : AnalyticExpression
+            Quantity with the symbols of the catalog.
+        geometric_units : bool, optional
+            Whether to set the symbols in ``unit_symbols`` to one.
+        rename : dict or None, optional
+            Map from names or symbols of the catalog to their replacements.
+
+        Returns
+        -------
+        AnalyticExpression
+            Converted quantity. The input, which may be cached, is unchanged.
+        """
+        if not geometric_units and not rename:
+            return quantity
+        if geometric_units and not self.unit_symbols:
+            raise ValueError(
+                f"No unit symbols are defined for {self.structure_name}; "
+                "use `rename` instead."
+            )
+
+        replacements = {}
+        if geometric_units:
+            replacements.update({name: sp.Integer(1) for name in self.unit_symbols})
+        for old, new in (rename or {}).items():
+            old_name = old if isinstance(old, str) else old.name
+            replacements[old_name] = sp.Symbol(new) if isinstance(new, str) else new
+
+        # All at once, so that symbols can also be swapped
+        substitutions = {
+            symbol: replacements[symbol.name]
+            for symbol in quantity.expr.free_symbols
+            if symbol.name in replacements
+        }
+        converted = quantity.expr.subs(substitutions, simultaneous=True)
+        return AnalyticExpression(converted)
 
     def get_entry(self, name=None, path=None):
         """

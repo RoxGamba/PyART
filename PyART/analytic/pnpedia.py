@@ -231,6 +231,7 @@ class PNPedia(AnalyticCatalog):
     """
 
     structure_name = "PNPedia"
+    unit_symbols = ("G", "c", "m")
 
     def __init__(self, path, download=False):
         """

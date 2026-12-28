@@ -231,3 +231,27 @@ def test_pnpedia_noninteger_order_truncation(pnpedia_instance):
     powers = [term.as_coeff_exponent(x_symbol)[1] for term in expr.as_ordered_terms()]
 
     assert float(max(powers)) <= 1 + 2.5
+
+
+def test_pnpedia_units_and_renamed_symbols(tmp_path):
+    (tmp_path / "energy.txt").write_text(r"-c^2 m \[Nu] x/2 (1 + x + Log[x] x^2)")
+    loader = pnpedia.PNPedia(str(tmp_path))
+    sp = pnpedia.sp
+    x, nu = sp.symbols("x nu")
+    eta, y = sp.symbols("eta y", positive=True)
+
+    geometric = loader.get_pn_quantity("energy", geometric_units=True)
+    assert sp.expand(geometric.expr + nu * x / 2 * (1 + x + sp.log(x) * x**2)) == 0
+
+    renamed = loader.get_pn_quantity(
+        "energy",
+        order=1,
+        variable="y",
+        geometric_units=True,
+        rename={"nu": eta, x: y},
+    )
+    assert sp.expand(renamed.expr + eta * y / 2 * (1 + y)) == 0
+
+    # The cached entry keeps the symbols of the catalog
+    names = {s.name for s in loader.get_pn_quantity("energy").expr.free_symbols}
+    assert names == {"c", "m", "nu", "x"}

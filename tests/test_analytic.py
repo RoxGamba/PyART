@@ -210,3 +210,44 @@ def test_eob_ID_to_ADM_preserved():
     }
     assert np.allclose(result["q_cart"], np.array([1.0, 0.0]))
     assert np.allclose(result["p_cart"], np.array([0.0, 0.0]))
+
+
+def test_analytic_expression_matches_symbols_by_name():
+    """Names must match symbols that carry assumptions."""
+    x = sp.Symbol("x", positive=True)
+    a = sp.Symbol("a")
+    expr = AnalyticExpression(1 + a * x + x**2 + x**3)
+
+    assert expr.truncate("x", 1).expr == 1 + a * x
+    assert expr.pn_order("x") == (3, 3)
+    assert sp.expand(expr.derivative("x").expr - (a + 2 * x + 3 * x**2)) == 0
+    assert expr.diff("x").expr == expr.derivative("x").expr
+    assert AnalyticExpression(expr.expr, var=("x", "a")).var == (x, a)
+
+    # A symbol with other assumptions is a different one: warn about it
+    with pytest.warns(UserWarning, match="assumptions"):
+        assert expr.truncate(sp.Symbol("x"), 1).expr == expr.expr
+
+    ambiguous = AnalyticExpression(x + sp.Symbol("x") ** 2)
+    with pytest.raises(ValueError, match="Several symbols"):
+        ambiguous.truncate("x", 1)
+
+
+def test_analytic_expression_series_to_latex():
+    x = sp.Symbol("x", positive=True)
+    nu = sp.Symbol("nu")
+    third = sp.Rational(3, 2)
+    expr = AnalyticExpression(
+        -x / 2 * (1 - (nu + 9) * x / 12 + 2 * sp.pi * x**third + x**2 * sp.log(x))
+    )
+    assert expr.series_to_latex("x", prefactor=-x / 2) == (
+        r"- \frac{x}{2} \left[1 - \frac{\nu + 9}{12} x"
+        r" + 2 \pi x^{\frac{3}{2}} + \log{\left(x \right)} x^{2}\right]"
+    )
+    assert AnalyticExpression(x**2 - x).series_to_latex("x") == "-x + x^{2}"
+    assert AnalyticExpression(1 - 2 * x).series_to_latex("x") == "1 - 2 x"
+    assert AnalyticExpression(x - x, var=x).series_to_latex("x") == "0"
+    unsimplified = AnalyticExpression(1 - (nu + 1) * x)
+    assert unsimplified.series_to_latex("x", simplify=None).startswith("1 ")
+    with pytest.raises(ValueError, match="truncate"):
+        AnalyticExpression(sp.sqrt(1 + x)).series_to_latex("x")

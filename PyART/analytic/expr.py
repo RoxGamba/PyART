@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import sympy as sp
 
@@ -25,6 +27,83 @@ def _is_sympy(x):
     return False
 
 
+def _resolve_symbol(var, expr=None):
+    """Return the symbol that ``var`` refers to within an expression.
+
+    SymPy symbols that share a name but not their assumptions are different
+    objects: ``Symbol("x")`` never matches ``Symbol("x", positive=True)``.
+    Names given as strings are therefore looked up among the free symbols of
+    ``expr``, rather than converted to a new symbol.
+
+    Parameters
+    ----------
+    var : str or sympy.Symbol
+        Name or symbol to resolve.
+    expr : object, optional
+        SymPy expression whose free symbols are searched.
+
+    Returns
+    -------
+    sympy.Symbol
+        The matching symbol of ``expr``, or a plain symbol when a name has no
+        match. Symbols are returned unchanged.
+
+    Raises
+    ------
+    ValueError
+        If several symbols of ``expr`` have the requested name.
+    """
+    free_symbols = getattr(expr, "free_symbols", set())
+    name = var if isinstance(var, str) else getattr(var, "name", None)
+    matches = [symbol for symbol in free_symbols if symbol.name == name]
+
+    if not isinstance(var, str):
+        if matches and var not in matches:
+            warnings.warn(
+                f"The expression contains a symbol named '{name}', but with "
+                "assumptions that differ from those of the one requested. "
+                "The two are different for SymPy; pass the name as a string "
+                "to match by name.",
+                stacklevel=3,
+            )
+        return var
+
+    if len(matches) > 1:
+        raise ValueError(
+            f"Several symbols named '{name}', with different assumptions, "
+            "appear in the expression. Pass the symbol itself."
+        )
+    return matches[0] if matches else sp.symbols(var)
+
+
+def _split_sign(coefficient):
+    """Split a coefficient into a sign and a remainder, for display.
+
+    Parameters
+    ----------
+    coefficient : sympy.Expr
+        Nonzero coefficient.
+
+    Returns
+    -------
+    tuple[str, sympy.Expr]
+        ``"+"`` or ``"-"``, and the coefficient without that sign. Sums whose
+        terms are mostly negative absorb it instead.
+    """
+    number, rest = coefficient.as_coeff_Mul()
+    factors = [] if rest == 1 else list(sp.Mul.make_args(rest))
+    for i, factor in enumerate(factors):
+        if number < 0 and factor.is_Add:
+            negative = sum(t.could_extract_minus_sign() for t in factor.args)
+            if 2 * negative > len(factor.args):
+                factors[i], number = sp.expand(-factor), -number
+    if abs(number) != 1 or not factors:
+        factors.insert(0, abs(number))
+    # Unevaluated, or numerical factors would be distributed over sums
+    remainder = factors[0] if len(factors) == 1 else sp.Mul(*factors, evaluate=False)
+    return ("-" if number < 0 else "+"), remainder
+
+
 def _get_x_exponent(term, x_symbol=None):
     """Return the exponent of a variable within a single expression term.
 
@@ -48,7 +127,7 @@ def _get_x_exponent(term, x_symbol=None):
     if x_symbol is None:
         x_symbol = sp.symbols("x")
     elif isinstance(x_symbol, str):
-        x_symbol = sp.symbols(x_symbol)
+        x_symbol = _resolve_symbol(x_symbol, term)
     elif not isinstance(x_symbol, sp.Symbol):
         raise TypeError("x_symbol must be str or sympy.Symbol")
 
@@ -92,7 +171,7 @@ def _get_x_power_range(expr, x_symbol=None):
     if x_symbol is None:
         x_symbol = sp.symbols("x")
     elif isinstance(x_symbol, str):
-        x_symbol = sp.symbols(x_symbol)
+        x_symbol = _resolve_symbol(x_symbol, expr)
 
     expr = sp.expand(expr)
     if expr.is_Add:
@@ -212,7 +291,7 @@ class AnalyticExpression(object):
             self.var = tuple(sorted(self.expr.free_symbols, key=lambda s: s.name))
         elif var is not None:
             self.var = tuple(
-                sp.symbols(v) if isinstance(v, str) else v
+                _resolve_symbol(v, self.expr) if isinstance(v, str) else v
                 for v in (var if isinstance(var, (tuple, list)) else (var,))
             )
         else:
@@ -423,7 +502,7 @@ class AnalyticExpression(object):
         """
         if self.expr is None:
             raise ValueError("No expression set")
-        v = sp.symbols(var) if isinstance(var, str) else var
+        v = _resolve_symbol(var, self.expr)
         return self._wrap_result(self.expr.diff(v))
 
     def pn_order(self, var):
@@ -447,7 +526,7 @@ class AnalyticExpression(object):
         """
         if self.expr is None:
             raise ValueError("No expression set")
-        v = sp.symbols(var) if isinstance(var, str) else var
+        v = _resolve_symbol(var, self.expr)
         tmp = self.expr.replace(sp.log(v), sp.symbols("logx0"))
         tmp = sp.expand(tmp)
         min_exp, max_exp = _get_x_power_range(tmp, x_symbol=v)
@@ -576,7 +655,7 @@ class AnalyticExpression(object):
         """
         if self.expr is None:
             raise ValueError("No expression set")
-        v = sp.symbols(var) if isinstance(var, str) else var
+        v = _resolve_symbol(var, self.expr)
         requested_order = sp.sympify(max_order)
         cache_key = (v, requested_order)
 
@@ -742,7 +821,7 @@ class AnalyticExpression(object):
             raw differentiation result.
         """
         normalized_symbols = tuple(
-            sp.symbols(symbol) if isinstance(symbol, str) else symbol
+            _resolve_symbol(symbol, self.expr) if isinstance(symbol, str) else symbol
             for symbol in symbols
         )
         return self._apply_sympy_method("diff", *normalized_symbols, **kwargs)
@@ -763,6 +842,79 @@ class AnalyticExpression(object):
         if self.expr is None:
             raise ValueError("No expression set")
         return sp.latex(self.expr)
+
+    def series_to_latex(self, var, prefactor=1, simplify=sp.factor):
+        """Render a series as LaTeX, in ascending powers of ``var``.
+
+        :meth:`to_latex` follows the internal ordering of SymPy, which mixes
+        the PN orders. Here each power of ``var`` (integer or not) appears
+        once, multiplied by its coefficient. Factors of ``log(var)`` are kept
+        inside the coefficients.
+
+        Parameters
+        ----------
+        var : str or sympy.Symbol
+            Expansion variable.
+        prefactor : object, optional
+            Overall factor to pull out of the series. Default is 1.
+        simplify : callable or None, optional
+            Function applied to each coefficient. Default is
+            :func:`sympy.factor`.
+
+        Returns
+        -------
+        str
+            LaTeX representation of the series.
+
+        Raises
+        ------
+        ValueError
+            If no expression is stored, or if it is not a sum of powers of
+            ``var``. In the latter case, call :meth:`truncate` first.
+        """
+        if self.expr is None:
+            raise ValueError("No expression set")
+        v = _resolve_symbol(var, self.expr)
+        prefactor = sp.sympify(getattr(prefactor, "expr", prefactor))
+        series = AnalyticExpression(sp.expand(self.expr / prefactor), var=v)
+        term_cache = series._build_truncation_terms(v)
+        if term_cache is None:
+            raise ValueError(
+                f"The expression is not a series in '{v}'. Use `truncate` first."
+            )
+
+        terms, log_v = term_cache
+        coefficients = {}
+        for term, exponent in terms:
+            coefficients[exponent] = (
+                coefficients.get(exponent, sp.Integer(0)) + term / v**exponent
+            )
+
+        pieces = []
+        for exponent in sorted(coefficients):
+            coefficient = coefficients[exponent].subs(log_v, sp.log(v))
+            if simplify is not None:
+                coefficient = simplify(coefficient)
+            if coefficient == 0:
+                continue
+            sign, coefficient = _split_sign(coefficient)
+            power = "" if exponent == 0 else sp.latex(v**exponent)
+            if power and coefficient == 1:
+                body = power
+            else:
+                body = sp.latex(coefficient)
+                if coefficient.is_Add and (power or sign == "-"):
+                    body = rf"\left({body}\right)"
+                body = f"{body} {power}".strip()
+            pieces.append((sign, body))
+
+        if not pieces:
+            return "0"
+        latex = ("-" if pieces[0][0] == "-" else "") + pieces[0][1]
+        latex += "".join(f" {sign} {body}" for sign, body in pieces[1:])
+        if prefactor != 1:
+            latex = rf"{sp.latex(prefactor)} \left[{latex}\right]"
+        return latex
 
     def to_function(self, modules="numpy"):
         """Compile the expression into a callable numerical function.
