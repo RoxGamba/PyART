@@ -232,6 +232,15 @@ def test_analytic_expression_matches_symbols_by_name():
     with pytest.raises(ValueError, match="Several symbols"):
         ambiguous.truncate("x", 1)
 
+    # SymPy functions accept the wrapper
+    wrapped = AnalyticExpression(1 + x)
+    assert sp.sqrt(wrapped) == sp.sqrt(1 + x)
+    assert sp.exp(wrapped) == sp.exp(1 + x)
+    assert x * wrapped == x * (1 + x)
+    negative = -wrapped
+    assert isinstance(negative, AnalyticExpression)
+    assert negative.expr == -1 - x
+
 
 def test_analytic_expression_series_to_latex():
     x = sp.Symbol("x", positive=True)
@@ -251,17 +260,6 @@ def test_analytic_expression_series_to_latex():
     assert unsimplified.series_to_latex("x", simplify=None).startswith("1 ")
     with pytest.raises(ValueError, match="truncate"):
         AnalyticExpression(sp.sqrt(1 + x)).series_to_latex("x")
-
-
-def test_sympy_functions_accept_the_wrapper():
-    x = sp.Symbol("x", positive=True)
-    wrapped = AnalyticExpression(1 + x)
-    assert sp.sqrt(wrapped) == sp.sqrt(1 + x)
-    assert sp.exp(wrapped) == sp.exp(1 + x)
-    assert x * wrapped == x * (1 + x)
-    negative = -wrapped
-    assert isinstance(negative, AnalyticExpression)
-    assert negative.expr == -1 - x
 
 
 def test_truncated_series():
@@ -318,10 +316,7 @@ def test_truncated_series():
     with pytest.raises(ValueError, match="only known"):
         f.coefficient(4)
 
-
-def test_truncated_series_with_hidden_zeros():
-    x, nu = sp.symbols("x nu")
-    i, root = sp.I, sp.sqrt(2)
+    nu, i, root = sp.Symbol("nu"), sp.I, sp.sqrt(2)
 
     def series(expr):
         return AnalyticExpression(expr).to_series("x", 4)
@@ -339,9 +334,7 @@ def test_truncated_series_with_hidden_zeros():
         assert sp.simplify(product.expr - 1) == 0
         assert not value.log().expr.has(sp.zoo, sp.nan)
 
-
-def test_analytic_expression_and_series_operands():
-    x = sp.Symbol("x")
+    # Expressions can be on either side too
     expr = AnalyticExpression(1 + x)
     series = AnalyticExpression(1 + 2 * x).to_series("x", 2)
     for mixed, expected in (

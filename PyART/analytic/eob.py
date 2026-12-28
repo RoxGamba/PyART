@@ -182,32 +182,6 @@ def tail_factor(ell, emm, omega, energy=1, r0=2 / sp.sqrt(sp.E)):
     )
 
 
-def tail_factor_squared(ell, emm, omega, energy=1):
-    r"""Squared modulus of the tail factor, :math:`|T_{\ell m}|^2`.
-
-    Unlike the modulus of :func:`tail_factor`, it contains elementary
-    functions only.
-
-    Parameters
-    ----------
-    ell, emm : int
-        Mode indices.
-    omega : object
-        Orbital frequency in units of the total mass.
-    energy : object, optional
-        Total energy of the system in units of the total mass. Default is 1.
-
-    Returns
-    -------
-    sympy.Expr
-        Unexpanded squared modulus.
-    """
-    khat = emm * sp.sympify(omega) * sp.sympify(energy)
-    z = 4 * sp.pi * khat
-    product = sp.prod([s**2 + 4 * khat**2 for s in range(1, ell + 1)])
-    return product * z / (1 - sp.exp(-z)) / sp.factorial(ell) ** 2
-
-
 def newtonian_prefactor(ell, emm, x="x", nu="nu", delta="delta", include_delta=True):
     r"""Leading-order nonspinning mode, in the phase convention of PNPedia.
 
