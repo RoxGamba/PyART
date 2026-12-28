@@ -7,6 +7,7 @@ SA, DC, RG, 2020-2025
 
 import numpy as np
 import sympy as sp
+from .adm import H_ADM  # noqa: F401, kept here for backward compatibility
 from .expr import AnalyticExpression, MathDispatcher, _is_sympy
 
 pi = np.pi
@@ -448,86 +449,6 @@ def eob_ID_to_ADM(eob_Wave, verbose=False, PN_order=2, rotate_on_x_axis=True):
         print("p EOB->ADM : {:.5e}, {:.5e}".format(pa[0], pa[1]))
         print("p ADM->EOB : {:.5e}, {:.5e}\n".format(pe_chk[0], pe_chk[1]))
     return out
-
-
-def H_ADM(r, pr, L, chi1, chi2, nu, pn=2):
-    """
-    ADM Hamiltonian
-    Eq C1 from https://arxiv.org/pdf/2209.00611
-
-    Parameters
-    ----------
-    r : float
-        Radial coordinate.
-    pr : float
-        Radial momentum.
-    L : float
-        Angular momentum.
-    chi1 : float
-        Dimensionless spin of body 1.
-    chi2 : float
-        Dimensionless spin of body 2.
-    nu : float
-        Symmetric mass ratio. Default is 0.25.
-    pn : int, optional
-        Post-Newtonian order (0, 1, or 2). Default is 2.
-
-    Returns
-    -------
-    H : float
-        ADM Hamiltonian at given PN order.
-    """
-
-    u = 1 / r
-    u2 = u * u
-    u3 = u2 * u
-    u4 = u3 * u
-
-    dm = np.sqrt(1 - 4 * nu)
-    m1 = (1 + dm) / 2
-    m2 = 1 - m1
-
-    H_0 = 0.5 * pr**2 - u + 0.5 * L**2 * u2
-    H_1 = (
-        0.5 * u2
-        - pr**2 * (nu + 3 / 2) * u
-        + +(pr**4) * (3 * nu / 8 - 1.0 / 8)
-        + +(L**2) * (-nu / 2 * u3 - 3.0 / 2 * u3 + pr**2 * (3 * nu / 4 - 1.0 / 4) * u2)
-        + L**4 * (3.0 * nu / 8 * u4 - 1.0 / 8 * u4)
-    )
-
-    H_2 = (
-        -nu / 4 * u3
-        - 0.5 * u3
-        + pr**2 * (9 * nu / 2 * u2 + 9 / 4 * u2)
-        + +(pr**4) * (-nu * nu - 5 * nu / 2 + 5 / 8) * u
-        + pr**6 * (5 * nu * nu / 16 - 5 * nu / 16 + 1.0 / 16)
-        + +(L**2)
-        * (
-            (3 * nu + 11 / 4) * u4
-            + pr**2 * (-nu * nu - 9 * nu / 2 + 5 / 4) * u3
-            + pr**4 * (15 * nu * nu / 16 - 15 * nu / 16 + 3.0 / 16) * u2
-        )
-        + +(L**4)
-        * (
-            (-3 * nu * nu / 8 - 2 * nu + 5 / 8) * u4 * u
-            + pr**2 * (15 * nu * nu / 16 - 15 * nu / 16 + 3.0 / 16) * u4
-        )
-        + L**6 * (5 * nu * nu / 16 - 5 * nu / 16 + 1.0 / 16) * u3 * u3
-    )
-
-    # Add spin part of Hamiltonian
-
-    H_S_LO = L * (u3) * (1.5 * nu * (chi1 + chi2) + 2 * (m1**2 * chi1 + m2**2 * chi2))
-
-    if pn == 0:
-        return H_0
-    elif pn == 1:
-        return H_0 + H_1
-    elif pn == 2:
-        return H_0 + H_1 + H_2 + H_S_LO
-    else:
-        raise ValueError("PN order not available, max is 2")
 
 
 ## EJ from dynamical variables (harmonic coordinates)

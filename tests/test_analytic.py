@@ -210,3 +210,162 @@ def test_eob_ID_to_ADM_preserved():
     }
     assert np.allclose(result["q_cart"], np.array([1.0, 0.0]))
     assert np.allclose(result["p_cart"], np.array([0.0, 0.0]))
+
+
+def test_analytic_expression_matches_symbols_by_name():
+    """Names must match symbols that carry assumptions."""
+    x = sp.Symbol("x", positive=True)
+    a = sp.Symbol("a")
+    expr = AnalyticExpression(1 + a * x + x**2 + x**3)
+
+    assert expr.truncate("x", 1).expr == 1 + a * x
+    assert expr.pn_order("x") == (3, 3)
+    assert sp.expand(expr.derivative("x").expr - (a + 2 * x + 3 * x**2)) == 0
+    assert expr.diff("x").expr == expr.derivative("x").expr
+    assert AnalyticExpression(expr.expr, var=("x", "a")).var == (x, a)
+
+    # A symbol with other assumptions is a different one: warn about it
+    with pytest.warns(UserWarning, match="assumptions"):
+        assert expr.truncate(sp.Symbol("x"), 1).expr == expr.expr
+
+    ambiguous = AnalyticExpression(x + sp.Symbol("x") ** 2)
+    with pytest.raises(ValueError, match="Several symbols"):
+        ambiguous.truncate("x", 1)
+
+    # SymPy functions accept the wrapper
+    wrapped = AnalyticExpression(1 + x)
+    assert sp.sqrt(wrapped) == sp.sqrt(1 + x)
+    assert sp.exp(wrapped) == sp.exp(1 + x)
+    assert x * wrapped == x * (1 + x)
+    negative = -wrapped
+    assert isinstance(negative, AnalyticExpression)
+    assert negative.expr == -1 - x
+
+
+def test_analytic_expression_series_to_latex():
+    x = sp.Symbol("x", positive=True)
+    nu = sp.Symbol("nu")
+    third = sp.Rational(3, 2)
+    expr = AnalyticExpression(
+        -x / 2 * (1 - (nu + 9) * x / 12 + 2 * sp.pi * x**third + x**2 * sp.log(x))
+    )
+    assert expr.series_to_latex("x", prefactor=-x / 2) == (
+        r"- \frac{x}{2} \left[1 - \frac{\nu + 9}{12} x"
+        r" + 2 \pi x^{\frac{3}{2}} + \log{\left(x \right)} x^{2}\right]"
+    )
+    assert AnalyticExpression(x**2 - x).series_to_latex("x") == "-x + x^{2}"
+    assert AnalyticExpression(1 - 2 * x).series_to_latex("x") == "1 - 2 x"
+    assert AnalyticExpression(x - x, var=x).series_to_latex("x") == "0"
+    unsimplified = AnalyticExpression(1 - (nu + 1) * x)
+    assert unsimplified.series_to_latex("x", simplify=None).startswith("1 ")
+    with pytest.raises(ValueError, match="truncate"):
+        AnalyticExpression(sp.sqrt(1 + x)).series_to_latex("x")
+
+
+def test_truncated_series():
+    x, a = sp.symbols("x a")
+    half = sp.Rational(1, 2)
+    first = AnalyticExpression(2 * x + a * x ** (5 * half) + x**3 * sp.log(x))
+    second = AnalyticExpression(1 - 3 * sp.sqrt(x) + sp.pi * x)
+    assert first.series_coefficients("x") == {1: 2, 5 * half: a, 3: sp.log(x)}
+    assert first.series_coefficients("x", order=1) == {1: 2}
+    f, g = first.to_series("x", 3), second.to_series("x")
+
+    def same(series, expr):
+        return sp.simplify(sp.expand(series.expr - expr)) == 0
+
+    # Products keep track of the order
+    product = f * g
+    assert product.order == 3
+    terms = sp.Add.make_args(sp.expand(first.expr * second.expr))
+    assert same(product, sum(t for t in terms if t.as_powers_dict()[x] <= 3))
+    assert same(f - g + 2 * x, first.expr - second.expr + 2 * x)
+    assert (f * x).order == 4 and (f / x).order == 2
+    assert (f * f).order == 4 and (1 / f).order == 1 and (f**half).order == 5 * half
+
+    # SymPy operands can be on either side
+    for mixed in (a * f, f * a, a + f, f + a, a - f, f - a, a / f, f / a):
+        assert type(mixed) is type(f)
+    assert same(a * f - f * a, 0) and same((a - f) + (f - a), 0)
+
+    # Inverse and roots, with a leading power
+    assert same(f / f, 1) and (f / f).order == 2
+    assert same(f**half * f**half, first.expr)
+    assert same((1 / f) * f, 1)
+    # A coefficient that is not a number can be inverted too
+    h = AnalyticExpression(a * x + x**2).to_series("x", 3)
+    assert same(1 / h, 1 / (a * x) - 1 / a**2 + x / a**3)
+
+    # Exponential and logarithm, against SymPy
+    v = sp.Symbol("v", positive=True)
+    for method, function in (("exp", sp.exp), ("log", sp.log)):
+        got = getattr(g.truncate(1), method)().expr.subs(x, v**2)
+        expected = function(second.expr.subs(x, v**2)).series(v, 0, 3).removeO()
+        assert sp.simplify(sp.expand(got - expected)) == 0
+    assert same((f / x).log().exp(), first.expr / x)
+    complex_series = AnalyticExpression(sp.I * x).to_series("x", 3)
+    assert same(complex_series**2, -(x**2))
+    assert same(complex_series.exp(), 1 + sp.I * x - x**2 / 2 - sp.I * x**3 / 6)
+
+    with pytest.raises(ValueError, match="truncate"):
+        AnalyticExpression(sp.sqrt(1 + x)).to_series("x", 2)
+    with pytest.raises(ValueError, match="truncate"):
+        g**-1
+    with pytest.raises(ValueError, match="vanishes"):
+        1 / AnalyticExpression(0, var=x).to_series("x", 2)
+    with pytest.raises(ValueError, match="only known"):
+        f.coefficient(4)
+
+    nu, i, root = sp.Symbol("nu"), sp.I, sp.sqrt(2)
+
+    def series(expr):
+        return AnalyticExpression(expr).to_series("x", 4)
+
+    # The leading coefficients vanish because I**2 = -1, sqrt(2)**2 = 2, etc.
+    cases = [
+        (series(1 + i * x) * series(1 - i * x) - 1 - x**2 + x**3, x**3),
+        (series(root + x) ** 2 - 2, 2 * root * x + x**2),
+        (series(nu + x) * (1 / nu) - 1, x / nu),
+        (series(1 - 3 * nu + x) * (1 / (1 - 3 * nu)) - 1, x / (1 - 3 * nu)),
+    ]
+    for value, expected in cases:
+        assert value.leading_power == min(sp.Poly(expected, x).monoms())[0]
+        product = (1 / value) * expected
+        assert sp.simplify(product.expr - 1) == 0
+        assert not value.log().expr.has(sp.zoo, sp.nan)
+
+    # Expressions can be on either side too
+    expr = AnalyticExpression(1 + x)
+    series = AnalyticExpression(1 + 2 * x).to_series("x", 2)
+    for mixed, expected in (
+        (expr + series, series + expr),
+        (expr - series, -(series - expr)),
+        (expr * series, series * expr),
+        (expr / series, series**-1 * expr),
+    ):
+        assert type(mixed) is type(series) and mixed.order == 2
+        assert sp.expand(mixed.expr - expected.expr) == 0
+
+
+def test_truncate_pm():
+    u, j, p, g = sp.symbols("u j p gamma")
+    kinetic = j**2 * u**2
+    # The centrifugal term is of order G^0
+    expr = AnalyticExpression(1 + kinetic + u + u * kinetic + u**2 + u**2 * sp.log(u))
+    assert sp.expand(expr.truncate_pm(1).expr - (1 + kinetic + u + u * kinetic)) == 0
+    assert sp.expand(expr.truncate_pm(2).expr - expr.expr) == 0
+    # Non-polynomial functions are expanded
+    metric = AnalyticExpression(g**2 / (1 - 2 * u) ** 2 - (1 + kinetic) / (1 - 2 * u))
+    expected = g**2 * (1 + 4 * u) - (1 + kinetic) * (1 + 2 * u)
+    assert sp.expand(metric.truncate_pm(1).expr - expected) == 0
+    # Scattering angles are series in 1 / j
+    assert AnalyticExpression(1 / j + 2 / j**2).truncate_pm(1).expr == 1 / j
+    # All the usual names of the angular momentum
+    for name in ("j", "p_phi", "p_varphi"):
+        expr = AnalyticExpression(u + u**2 + sp.Symbol(name) ** 2 * u**3)
+        assert sp.expand(expr.truncate_pm(1).expr - (expr.expr - u**2)) == 0
+    # General weights, here for a PN counting
+    hamiltonian = AnalyticExpression(sp.sqrt(1 + p**2) * (1 - u))
+    pn = hamiltonian.truncate_weighted({"u": 1, "p": sp.Rational(1, 2)}, 2)
+    expected = 1 + p**2 / 2 - u - p**4 / 8 - u * p**2 / 2
+    assert sp.expand(pn.expr - expected) == 0

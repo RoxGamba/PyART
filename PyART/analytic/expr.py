@@ -1,5 +1,12 @@
+import warnings
+from fractions import Fraction
+from math import gcd, inf, lcm
+
 import numpy as np
 import sympy as sp
+from sympy.polys.orderings import lex
+from sympy.polys.polyutils import parallel_dict_from_expr
+from sympy.polys.rings import PolyRing
 
 
 # ---------------------------------------------------------------------------
@@ -25,6 +32,117 @@ def _is_sympy(x):
     return False
 
 
+def _resolve_symbol(var, expr=None):
+    """Return the symbol that ``var`` refers to within an expression.
+
+    SymPy symbols that share a name but not their assumptions are different
+    objects: ``Symbol("x")`` never matches ``Symbol("x", positive=True)``.
+    Names given as strings are therefore looked up among the free symbols of
+    ``expr``, rather than converted to a new symbol.
+
+    Parameters
+    ----------
+    var : str or sympy.Symbol
+        Name or symbol to resolve.
+    expr : object, optional
+        SymPy expression whose free symbols are searched.
+
+    Returns
+    -------
+    sympy.Symbol
+        The matching symbol of ``expr``, or a plain symbol when a name has no
+        match. Symbols are returned unchanged.
+
+    Raises
+    ------
+    ValueError
+        If several symbols of ``expr`` have the requested name.
+    """
+    free_symbols = getattr(expr, "free_symbols", set())
+    name = var if isinstance(var, str) else getattr(var, "name", None)
+    matches = [symbol for symbol in free_symbols if symbol.name == name]
+
+    if not isinstance(var, str):
+        if matches and var not in matches:
+            warnings.warn(
+                f"The expression contains a symbol named '{name}', but with "
+                "assumptions that differ from those of the one requested. "
+                "The two are different for SymPy; pass the name as a string "
+                "to match by name.",
+                stacklevel=3,
+            )
+        return var
+
+    if len(matches) > 1:
+        raise ValueError(
+            f"Several symbols named '{name}', with different assumptions, "
+            "appear in the expression. Pass the symbol itself."
+        )
+    return matches[0] if matches else sp.symbols(var)
+
+
+def _unwrap(obj):
+    """Return the SymPy expression of a wrapper, a series or any other object.
+
+    Parameters
+    ----------
+    obj : object
+        :class:`AnalyticExpression`, :class:`TruncatedSeries`, or anything that
+        SymPy can convert.
+
+    Returns
+    -------
+    sympy.Expr
+        Unwrapped expression.
+    """
+    return sp.sympify(getattr(obj, "expr", obj))
+
+
+def _to_fraction(number):
+    """Convert a rational number to a fraction, which is faster to operate on.
+
+    Parameters
+    ----------
+    number : object
+        Python or SymPy number, or string.
+
+    Returns
+    -------
+    fractions.Fraction
+        The same number.
+    """
+    number = sp.Rational(number)
+    return Fraction(int(number.p), int(number.q))
+
+
+def _split_sign(coefficient):
+    """Split a coefficient into a sign and a remainder, for display.
+
+    Parameters
+    ----------
+    coefficient : sympy.Expr
+        Nonzero coefficient.
+
+    Returns
+    -------
+    tuple[str, sympy.Expr]
+        ``"+"`` or ``"-"``, and the coefficient without that sign. Sums whose
+        terms are mostly negative absorb it instead.
+    """
+    number, rest = coefficient.as_coeff_Mul()
+    factors = [] if rest == 1 else list(sp.Mul.make_args(rest))
+    for i, factor in enumerate(factors):
+        if number < 0 and factor.is_Add:
+            negative = sum(t.could_extract_minus_sign() for t in factor.args)
+            if 2 * negative > len(factor.args):
+                factors[i], number = sp.expand(-factor), -number
+    if abs(number) != 1 or not factors:
+        factors.insert(0, abs(number))
+    # Unevaluated, or numerical factors would be distributed over sums
+    remainder = factors[0] if len(factors) == 1 else sp.Mul(*factors, evaluate=False)
+    return ("-" if number < 0 else "+"), remainder
+
+
 def _get_x_exponent(term, x_symbol=None):
     """Return the exponent of a variable within a single expression term.
 
@@ -48,7 +166,7 @@ def _get_x_exponent(term, x_symbol=None):
     if x_symbol is None:
         x_symbol = sp.symbols("x")
     elif isinstance(x_symbol, str):
-        x_symbol = sp.symbols(x_symbol)
+        x_symbol = _resolve_symbol(x_symbol, term)
     elif not isinstance(x_symbol, sp.Symbol):
         raise TypeError("x_symbol must be str or sympy.Symbol")
 
@@ -92,7 +210,7 @@ def _get_x_power_range(expr, x_symbol=None):
     if x_symbol is None:
         x_symbol = sp.symbols("x")
     elif isinstance(x_symbol, str):
-        x_symbol = sp.symbols(x_symbol)
+        x_symbol = _resolve_symbol(x_symbol, expr)
 
     expr = sp.expand(expr)
     if expr.is_Add:
@@ -101,6 +219,477 @@ def _get_x_power_range(expr, x_symbol=None):
     else:
         p = _get_x_exponent(expr, x_symbol)
         return p, p
+
+
+# Stands for sp.I, which SymPy sometimes takes as part of the coefficients
+_IMAGINARY_UNIT = sp.Dummy("I")
+
+
+class TruncatedSeries:
+    """Power series in one variable, known through a given order.
+
+    Series are created with :meth:`AnalyticExpression.to_series`, and combined
+    with the usual operators. The order of the result is worked out from those
+    of the operands: for instance, dividing by ``x`` lowers it by one. Powers
+    can be fractional or negative, and coefficients can contain logarithms of
+    the expansion variable.
+
+    The coefficients are stored as polynomials with rational coefficients in
+    all the symbols, constants and functions that they contain. This makes
+    long calculations much faster than with symbolic expressions. Floating
+    point numbers are converted to rational ones.
+
+    Attributes
+    ----------
+    var : sympy.Symbol
+        Expansion variable.
+    order : fractions.Fraction or float
+        Highest power that is known. It is infinite for exact expressions.
+    """
+
+    def __init__(self, var, terms, ring, order=inf):
+        """Store the terms of a series. Use :meth:`from_coefficients` instead.
+
+        Parameters
+        ----------
+        var : sympy.Symbol
+            Expansion variable.
+        terms : dict
+            Polynomial coefficients, by power of ``var``.
+        ring : sympy.polys.rings.PolyRing
+            Ring of the coefficients.
+        order : fractions.Fraction or float, optional
+            Highest power that is known. Infinite by default.
+        """
+        self.var = var
+        self.order = order
+        self._ring = ring
+        self._terms = {p: terms[p] for p in sorted(terms) if p <= order and terms[p]}
+
+    # ------------------------------------------------------------------
+    # Conversions
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _to_ring(coefficients):
+        """Convert expressions to polynomials, and return their ring.
+
+        Parameters
+        ----------
+        coefficients : iterable
+            SymPy expressions, or objects that can be converted to them.
+
+        Returns
+        -------
+        tuple[list, sympy.polys.rings.PolyRing]
+            The polynomials, and their common ring.
+        """
+        exprs = [sp.sympify(c).xreplace({sp.I: _IMAGINARY_UNIT}) for c in coefficients]
+        exprs = [
+            sp.nsimplify(c, rational=True) if c.has(sp.Float) else c for c in exprs
+        ]
+        # The dummy makes sure that there is at least one generator
+        polynomials, generators = parallel_dict_from_expr(exprs + [_IMAGINARY_UNIT])
+        ring = PolyRing(generators, sp.QQ, lex)
+        elements = [
+            ring.from_dict({m: sp.QQ.from_sympy(c) for m, c in p.items() if c != 0})
+            for p in polynomials[:-1]
+        ]
+        return elements, ring
+
+    @classmethod
+    def from_coefficients(cls, coefficients, var, order=inf):
+        """Create a series from a ``{power: coefficient}`` dictionary.
+
+        Parameters
+        ----------
+        coefficients : dict
+            Coefficients, by rational power of ``var``.
+        var : sympy.Symbol
+            Expansion variable.
+        order : fractions.Fraction or float, optional
+            Highest power that is known. Infinite by default.
+
+        Returns
+        -------
+        TruncatedSeries
+            Series with the given coefficients.
+        """
+        elements, ring = cls._to_ring(coefficients.values())
+        powers = []
+        for power in coefficients:
+            if not sp.sympify(power).is_Rational:
+                raise ValueError("Only rational powers are supported.")
+            powers.append(_to_fraction(power))
+        return cls(var, dict(zip(powers, elements)), ring, order)
+
+    @staticmethod
+    def _to_expr(element):
+        """Convert a polynomial coefficient to an expression.
+
+        Parameters
+        ----------
+        element : sympy.polys.rings.PolyElement
+            Coefficient.
+
+        Returns
+        -------
+        sympy.Expr
+            Coefficient, expanded if its generators are not all symbols.
+        """
+        expr = element.as_expr()
+        # Products of generators such as I, sqrt(2) or 1 / nu can simplify
+        if not all(g.is_Symbol and g != _IMAGINARY_UNIT for g in element.ring.symbols):
+            expr = sp.expand(expr.xreplace({_IMAGINARY_UNIT: sp.I}))
+        return expr
+
+    @property
+    def coefficients(self):
+        """Nonzero coefficients, as a ``{power: expression}`` dictionary.
+
+        Returns
+        -------
+        dict[sympy.Rational, sympy.Expr]
+            Coefficients, in ascending order of the powers.
+        """
+        out = {sp.Rational(p): self._to_expr(c) for p, c in self._terms.items()}
+        return {p: c for p, c in out.items() if c != 0}
+
+    def coefficient(self, power):
+        """Coefficient of a power of the expansion variable.
+
+        Parameters
+        ----------
+        power : object
+            Rational power.
+
+        Returns
+        -------
+        sympy.Expr
+            Coefficient, zero if there is no such term.
+        """
+        power = _to_fraction(power)
+        if power > self.order:
+            raise ValueError(f"The series is only known through order {self.order}.")
+        return self._to_expr(self._terms.get(power, self._ring.zero))
+
+    @property
+    def expr(self):
+        """The series, as a SymPy expression.
+
+        Returns
+        -------
+        sympy.Expr
+            Sum of the known terms.
+        """
+        return sp.Add(*[c * self.var**p for p, c in self.coefficients.items()])
+
+    def to_expression(self):
+        """The series, as an :class:`AnalyticExpression`.
+
+        Returns
+        -------
+        AnalyticExpression
+            Sum of the known terms. The order is lost.
+        """
+        expr = self.expr
+        return AnalyticExpression(expr, var=None if expr.free_symbols else self.var)
+
+    # There is no `_sympy_` method on purpose: SymPy would convert the series to
+    # an expression in products such as `symbol * series`, and lose its order
+
+    def __repr__(self):
+        order = "" if self.order == inf else f", order={self.order}"
+        return f"TruncatedSeries({self.expr}, var={self.var}{order})"
+
+    # ------------------------------------------------------------------
+    # Arithmetic
+    # ------------------------------------------------------------------
+    @property
+    def leading_power(self):
+        """Lowest power with a nonzero coefficient, or None for a zero series.
+
+        Returns
+        -------
+        fractions.Fraction or None
+            Leading power.
+        """
+        # Relations between generators, e.g. I**2 = -1, sqrt(2)**2 = 2 or
+        # nu * (1 / nu) = 1, are not known to the ring: check them here
+        return next((p for p, c in self._terms.items() if not self._vanishes(c)), None)
+
+    @classmethod
+    def _vanishes(cls, element):
+        """Whether a coefficient is zero, also after simplification.
+
+        Parameters
+        ----------
+        element : sympy.polys.rings.PolyElement
+            Coefficient.
+
+        Returns
+        -------
+        bool
+            True if the coefficient is zero.
+        """
+        if element.is_ground:
+            return not element
+        numerator = sp.fraction(sp.together(cls._to_expr(element)))[0]
+        return sp.expand(numerator) == 0
+
+    def _convert(self, other):
+        """Convert an exact operand to a series.
+
+        Parameters
+        ----------
+        other : AnalyticExpression or object
+            Expression, taken to be exact.
+
+        Returns
+        -------
+        TruncatedSeries
+            Series of infinite order.
+        """
+        expr = _unwrap(other)
+        # Most operands are single terms, which do not need to be expanded
+        coefficient, power = expr.as_independent(self.var, as_Add=False)
+        base, exponent = power.as_base_exp()
+        if power == 1:
+            exponent = 0
+        elif base != self.var or not exponent.is_Rational:
+            return AnalyticExpression(expr).to_series(self.var)
+        return TruncatedSeries.from_coefficients({exponent: coefficient}, self.var)
+
+    def _common(self, other):
+        """Return the terms of two operands in a common ring, and the ring.
+
+        Parameters
+        ----------
+        other : object
+            Second operand: a series or an exact expression.
+
+        Returns
+        -------
+        tuple
+            Terms of the two operands, their ring, and the second operand as a
+            series.
+        """
+        if not isinstance(other, TruncatedSeries):
+            other = self._convert(other)
+        if other.var != self.var:
+            raise ValueError("The series have different expansion variables.")
+        if self._ring == other._ring:
+            return self._terms, other._terms, self._ring, other
+        generators = dict.fromkeys(self._ring.symbols + other._ring.symbols)
+        ring = PolyRing(tuple(generators), sp.QQ, lex)
+        a, b = (
+            {p: c.set_ring(ring) for p, c in s._terms.items()} for s in (self, other)
+        )
+        return a, b, ring, other
+
+    def truncate(self, order):
+        """Lower the order of the series.
+
+        Parameters
+        ----------
+        order : object
+            Highest power to keep. It has no effect if it is above the current
+            order.
+
+        Returns
+        -------
+        TruncatedSeries
+            Truncated series.
+        """
+        order = min(self.order, _to_fraction(order))
+        return TruncatedSeries(self.var, self._terms, self._ring, order)
+
+    def __add__(self, other):
+        a, b, ring, other = self._common(other)
+        terms = dict(a)
+        for p, c in b.items():
+            terms[p] = terms.get(p, ring.zero) + c
+        return TruncatedSeries(self.var, terms, ring, min(self.order, other.order))
+
+    __radd__ = __add__
+
+    def __neg__(self):
+        terms = {p: -c for p, c in self._terms.items()}
+        return TruncatedSeries(self.var, terms, self._ring, self.order)
+
+    def __sub__(self, other):
+        return self + (-other)
+
+    def __rsub__(self, other):
+        return (-self) + other
+
+    def __mul__(self, other):
+        a, b, ring, other = self._common(other)
+        # A series without terms starts beyond its order
+        lead_a = next(iter(a), self.order)
+        lead_b = next(iter(b), other.order)
+        order = min(self.order + lead_b, other.order + lead_a)
+        terms = {}
+        for p, c in a.items():
+            for q, d in b.items():
+                if p + q > order:
+                    break
+                terms[p + q] = terms.get(p + q, ring.zero) + c * d
+        return TruncatedSeries(self.var, terms, ring, order)
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, other):
+        if isinstance(other, TruncatedSeries):
+            return self * other**-1
+        return self * (1 / _unwrap(other))
+
+    def __rtruediv__(self, other):
+        return self**-1 * other
+
+    def _normalized(self):
+        """Return the leading power and coefficient, and the series over them.
+
+        Returns
+        -------
+        tuple[fractions.Fraction, sympy.Expr, TruncatedSeries]
+            Leading power and coefficient, and the series divided by them.
+        """
+        start = self.leading_power
+        if start is None:
+            raise ValueError("The series vanishes at the order at which it is known.")
+        lead, ring = self._terms[start], self._ring
+        order = self.order - start
+        known = {p: c for p, c in self._terms.items() if p >= start}
+        if lead.is_ground:
+            number = 1 / lead.LC
+            terms = {p - start: c * number for p, c in known.items()}
+            return (
+                start,
+                self._to_expr(lead),
+                TruncatedSeries(self.var, terms, ring, order),
+            )
+        lead = self._to_expr(lead)
+        terms = {
+            sp.Rational(p - start): sp.expand(sp.cancel(self._to_expr(c) / lead))
+            for p, c in known.items()
+        }
+        relative = TruncatedSeries.from_coefficients(terms, self.var, order)
+        return start, lead, relative
+
+    def _recurrence(self, function):
+        """Apply ``function(c, k, out)``, giving the k-th coefficient of the result.
+
+        Here ``c`` and ``out`` are the coefficients of the series and of the
+        result, on a regular grid of powers.
+
+        Parameters
+        ----------
+        function : callable
+            Function described above. ``k`` is the index in the grid, and ``out``
+            contains the coefficients already found.
+
+        Returns
+        -------
+        TruncatedSeries
+            Result, of the same order as the series.
+        """
+        powers = [p for p in self._terms if p]
+        if self.order == inf and powers:
+            raise ValueError("Set the order of the series with `truncate` first.")
+        denominator = lcm(*[p.denominator for p in powers])
+        step = Fraction(gcd(*[int(p * denominator) for p in powers]), denominator)
+        size = int(self.order / step) if powers else 0
+        zero = self._ring.zero
+        c = [self._terms.get(k * step, zero) for k in range(size + 1)]
+        out = []
+        for k in range(size + 1):
+            out.append(function(c, k, out))
+        terms = {k * step: value for k, value in enumerate(out)}
+        return TruncatedSeries(self.var, terms, self._ring, self.order)
+
+    def __pow__(self, exponent):
+        """Raise the series to any rational power.
+
+        Parameters
+        ----------
+        exponent : object
+            Rational exponent.
+
+        Returns
+        -------
+        TruncatedSeries
+            Power of the series.
+        """
+        exponent = sp.Rational(exponent)
+        if exponent == 0:
+            return AnalyticExpression(1).to_series(self.var)
+        if exponent.is_Integer and 0 < exponent < 4:
+            out = self
+            for _ in range(int(exponent) - 1):
+                out = out * self
+            return out
+
+        start, lead, relative = self._normalized()
+        one = relative._ring.one
+        value = _to_fraction(exponent)
+
+        def miller(c, k, out):
+            """J.C.P. Miller's recurrence."""
+            if k == 0:
+                return one
+            weights = ((value * i - k + i) / k for i in range(1, k + 1))
+            return sum(
+                c[i] * out[k - i] * sp.QQ(w.numerator, w.denominator)
+                for i, w in enumerate(weights, start=1)
+            )
+
+        power = relative._recurrence(miller)
+        shift = start * value
+        terms = {p + shift: c for p, c in power._terms.items()}
+        power = TruncatedSeries(self.var, terms, power._ring, power.order + shift)
+        return power if lead == 1 else power * lead**exponent
+
+    def exp(self):
+        """Exponential of the series.
+
+        Returns
+        -------
+        TruncatedSeries
+            Exponential, of the same order as the series.
+        """
+        if self.leading_power is not None and self.leading_power < 0:
+            raise ValueError("The series contains negative powers.")
+        constant = self._to_expr(self._terms.get(0, self._ring.zero))
+        ring = self._ring
+
+        def recurrence(c, k, out):
+            if k == 0:
+                return ring.one
+            return sum(c[i] * out[k - i] * sp.QQ(i, k) for i in range(1, k + 1))
+
+        out = self._recurrence(recurrence)
+        return out if constant == 0 else out * sp.exp(constant)
+
+    def log(self):
+        """Logarithm of the series.
+
+        Returns
+        -------
+        TruncatedSeries
+            Logarithm. It contains ``log(var)`` if the leading power is not zero.
+        """
+        start, lead, relative = self._normalized()
+        ring = relative._ring
+
+        def recurrence(c, k, out):
+            if k == 0:
+                return ring.zero
+            terms = (out[i] * c[k - i] * sp.QQ(i, k) for i in range(1, k))
+            return c[k] - sum(terms)
+
+        out = relative._recurrence(recurrence)
+        constant = sp.log(lead) + sp.Rational(start) * sp.log(self.var)
+        return out if constant == 0 else out + constant
 
 
 class MathDispatcher:
@@ -212,7 +801,7 @@ class AnalyticExpression(object):
             self.var = tuple(sorted(self.expr.free_symbols, key=lambda s: s.name))
         elif var is not None:
             self.var = tuple(
-                sp.symbols(v) if isinstance(v, str) else v
+                _resolve_symbol(v, self.expr) if isinstance(v, str) else v
                 for v in (var if isinstance(var, (tuple, list)) else (var,))
             )
         else:
@@ -423,7 +1012,7 @@ class AnalyticExpression(object):
         """
         if self.expr is None:
             raise ValueError("No expression set")
-        v = sp.symbols(var) if isinstance(var, str) else var
+        v = _resolve_symbol(var, self.expr)
         return self._wrap_result(self.expr.diff(v))
 
     def pn_order(self, var):
@@ -447,7 +1036,7 @@ class AnalyticExpression(object):
         """
         if self.expr is None:
             raise ValueError("No expression set")
-        v = sp.symbols(var) if isinstance(var, str) else var
+        v = _resolve_symbol(var, self.expr)
         tmp = self.expr.replace(sp.log(v), sp.symbols("logx0"))
         tmp = sp.expand(tmp)
         min_exp, max_exp = _get_x_power_range(tmp, x_symbol=v)
@@ -576,7 +1165,7 @@ class AnalyticExpression(object):
         """
         if self.expr is None:
             raise ValueError("No expression set")
-        v = sp.symbols(var) if isinstance(var, str) else var
+        v = _resolve_symbol(var, self.expr)
         requested_order = sp.sympify(max_order)
         cache_key = (v, requested_order)
 
@@ -742,7 +1331,7 @@ class AnalyticExpression(object):
             raw differentiation result.
         """
         normalized_symbols = tuple(
-            sp.symbols(symbol) if isinstance(symbol, str) else symbol
+            _resolve_symbol(symbol, self.expr) if isinstance(symbol, str) else symbol
             for symbol in symbols
         )
         return self._apply_sympy_method("diff", *normalized_symbols, **kwargs)
@@ -763,6 +1352,227 @@ class AnalyticExpression(object):
         if self.expr is None:
             raise ValueError("No expression set")
         return sp.latex(self.expr)
+
+    def truncate_weighted(self, weights, max_order):
+        """Expand and truncate according to the weights of several variables.
+
+        Every variable is counted as ``t**weight``, and the result is truncated
+        at the power ``max_order`` of ``t``. Logarithms of the variables count
+        as coefficients, as in :meth:`truncate`.
+
+        Parameters
+        ----------
+        weights : dict
+            Weights, by name or symbol. Variables that do not appear in the
+            expression are ignored.
+        max_order : object
+            Highest total weight to keep.
+
+        Returns
+        -------
+        AnalyticExpression
+            Truncated expression.
+
+        Examples
+        --------
+        PN counting with ``u ~ p^2 ~ 1/c^2`` in units where c = 1:
+
+        >>> H.truncate_weighted({"u": 1, "p_r": sp.Rational(1, 2)}, 3)
+        """
+        if self.expr is None:
+            raise ValueError("No expression set")
+        weights = {
+            _resolve_symbol(v, self.expr): sp.Rational(w) for v, w in weights.items()
+        }
+        weights = {v: w for v, w in weights.items() if v in self.expr.free_symbols}
+        logs = {sp.log(v): sp.Dummy(f"log_{v.name}") for v in weights}
+        scale = sp.ilcm(1, 1, *[w.q for w in weights.values()])
+        t = sp.Dummy("t", positive=True)
+        scaled = self.expr.subs(logs).subs(
+            {v: v * t ** (w * scale) for v, w in weights.items()}, simultaneous=True
+        )
+        scaled = sp.powdenest(sp.expand_power_base(scaled, force=True), force=True)
+        truncated = AnalyticExpression(scaled, var=t).truncate(
+            t, sp.sympify(max_order) * scale
+        )
+        restore = {dummy: log for log, dummy in logs.items()}
+        return self._wrap_result(sp.expand(truncated.expr.subs(t, 1)).subs(restore))
+
+    def truncate_pm(self, max_order, weights=None):
+        """Truncate at a given post-Minkowskian order, i.e. power of G.
+
+        In geometric units G does not appear explicitly, so that its powers are
+        counted from those of the other variables. By default, ``G`` and
+        ``u = G M / r`` count as G, the dimensionless separation ``r``, impact
+        parameter ``b`` and angular momenta ``j``, ``p_phi`` and ``p_varphi``
+        as 1/G. In particular, ``j**2 * u**2`` is of order zero, as it has to
+        be. Symbols with any other name count as order zero: use ``weights``
+        if they scale with G.
+
+        Parameters
+        ----------
+        max_order : object
+            Highest power of G to keep.
+        weights : dict or None, optional
+            Weights to use instead of the default ones, by name or symbol.
+
+        Returns
+        -------
+        AnalyticExpression
+            Truncated expression.
+        """
+        if weights is None:
+            weights = {"G": 1, "u": 1, "r": -1, "b": -1}
+            weights.update({"j": -1, "p_phi": -1, "p_varphi": -1})
+        return self.truncate_weighted(weights, max_order)
+
+    def series_coefficients(self, var, order=None):
+        """Return the coefficients of a series, by power of ``var``.
+
+        Parameters
+        ----------
+        var : str or sympy.Symbol
+            Expansion variable.
+        order : object, optional
+            Highest power to keep. By default, all of them.
+
+        Returns
+        -------
+        dict[sympy.Rational, sympy.Expr]
+            Nonzero coefficients, in ascending order. They can contain
+            ``log(var)``.
+
+        Raises
+        ------
+        ValueError
+            If the expression is not a sum of powers of ``var``. In that case,
+            call :meth:`truncate` first.
+        """
+        if self.expr is None:
+            raise ValueError("No expression set")
+        v = _resolve_symbol(var, self.expr)
+        # Expand logarithms of products, such as log(16 x)
+        expr = self.expr.replace(
+            lambda e: isinstance(e, sp.log) and e.args[0] != v and e.has(v),
+            lambda e: sp.expand_log(e, force=True),
+        )
+        term_cache = AnalyticExpression(expr, var=v)._build_truncation_terms(v)
+        if term_cache is None:
+            raise ValueError(
+                f"The expression is not a series in '{v}'. Use `truncate` first."
+            )
+        terms, log_v = term_cache
+        collected = {}
+        for term, exponent in terms:
+            if order is None or exponent <= order:
+                collected.setdefault(exponent, []).append(term / v**exponent)
+        coefficients = {}
+        for exponent in sorted(collected):
+            coefficient = sp.expand(sp.Add(*collected[exponent]))
+            if coefficient != 0:
+                coefficients[exponent] = coefficient.subs(log_v, sp.log(v))
+        return coefficients
+
+    def to_series(self, var, order=None):
+        """Convert to a series that can be multiplied, divided, etc. quickly.
+
+        Parameters
+        ----------
+        var : str or sympy.Symbol
+            Expansion variable.
+        order : object, optional
+            Order through which the expression is known. Higher powers are
+            dropped, here and in the operations that follow. By default, the
+            expression is taken to be exact.
+
+        Returns
+        -------
+        TruncatedSeries
+            Series, with the operators ``+ - * / **`` and the methods ``exp``
+            and ``log``. Use ``expr`` or ``to_expression`` to go back.
+
+        Raises
+        ------
+        ValueError
+            If the expression is not a sum of powers of ``var``. In that case,
+            call :meth:`truncate` first.
+
+        Examples
+        --------
+        >>> h = AnalyticExpression("1 + a*x + b*x**(3/2)").to_series("x", 2)
+        >>> (h / (1 - 2 * x)) ** 2      # doctest: +SKIP
+        """
+        if self.expr is None:
+            raise ValueError("No expression set")
+        v = _resolve_symbol(var, self.expr)
+        if not self.expr.has(v):
+            coefficients = {0: self.expr}
+        else:
+            coefficients = self.series_coefficients(v, order)
+        order = inf if order is None else _to_fraction(order)
+        return TruncatedSeries.from_coefficients(coefficients, v, order)
+
+    def series_to_latex(self, var, prefactor=1, simplify=sp.factor):
+        """Render a series as LaTeX, in ascending powers of ``var``.
+
+        :meth:`to_latex` follows the internal ordering of SymPy, which mixes
+        the PN orders. Here each power of ``var`` (integer or not) appears
+        once, multiplied by its coefficient. Factors of ``log(var)`` are kept
+        inside the coefficients.
+
+        Parameters
+        ----------
+        var : str or sympy.Symbol
+            Expansion variable.
+        prefactor : object, optional
+            Overall factor to pull out of the series. Default is 1.
+        simplify : callable or None, optional
+            Function applied to each coefficient. Default is
+            :func:`sympy.factor`.
+
+        Returns
+        -------
+        str
+            LaTeX representation of the series.
+
+        Raises
+        ------
+        ValueError
+            If no expression is stored, or if it is not a sum of powers of
+            ``var``. In the latter case, call :meth:`truncate` first.
+        """
+        if self.expr is None:
+            raise ValueError("No expression set")
+        v = _resolve_symbol(var, self.expr)
+        prefactor = _unwrap(prefactor)
+        series = AnalyticExpression(sp.expand(self.expr / prefactor), var=v)
+        coefficients = series.series_coefficients(v)
+
+        pieces = []
+        for exponent in sorted(coefficients):
+            coefficient = coefficients[exponent]
+            if simplify is not None:
+                coefficient = simplify(coefficient)
+            if coefficient == 0:
+                continue
+            sign, coefficient = _split_sign(coefficient)
+            power = "" if exponent == 0 else sp.latex(v**exponent)
+            if power and coefficient == 1:
+                body = power
+            else:
+                body = sp.latex(coefficient)
+                if coefficient.is_Add and (power or sign == "-"):
+                    body = rf"\left({body}\right)"
+                body = f"{body} {power}".strip()
+            pieces.append((sign, body))
+
+        if not pieces:
+            return "0"
+        latex = ("-" if pieces[0][0] == "-" else "") + pieces[0][1]
+        latex += "".join(f" {sign} {body}" for sign, body in pieces[1:])
+        if prefactor != 1:
+            latex = rf"{sp.latex(prefactor)} \left[{latex}\right]"
+        return latex
 
     def to_function(self, modules="numpy"):
         """Compile the expression into a callable numerical function.
@@ -801,13 +1611,24 @@ class AnalyticExpression(object):
         return self.expr
 
     def __getattr__(self, name):
+        # Special names must not be forwarded: with `__sympy__`, SymPy would
+        # take the wrapper for one of its own objects and not convert it
+        if name.startswith("__"):
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}'"
+            )
         if self.expr is not None and hasattr(self.expr, name):
             return getattr(self.expr, name)
         raise AttributeError(
             f"'{type(self).__name__}' object has no attribute '{name}'"
         )
 
+    def __neg__(self):
+        return AnalyticExpression(-self.expr)
+
     def __add__(self, other):
+        if isinstance(other, TruncatedSeries):
+            return NotImplemented  # the series handles it, and keeps its order
         other_expr = other.expr if isinstance(other, AnalyticExpression) else other
         return AnalyticExpression(self.expr + other_expr)
 
@@ -815,6 +1636,8 @@ class AnalyticExpression(object):
         return self.__add__(other)
 
     def __sub__(self, other):
+        if isinstance(other, TruncatedSeries):
+            return NotImplemented  # the series handles it, and keeps its order
         other_expr = other.expr if isinstance(other, AnalyticExpression) else other
         return AnalyticExpression(self.expr - other_expr)
 
@@ -823,6 +1646,8 @@ class AnalyticExpression(object):
         return AnalyticExpression(other_expr - self.expr)
 
     def __mul__(self, other):
+        if isinstance(other, TruncatedSeries):
+            return NotImplemented  # the series handles it, and keeps its order
         other_expr = other.expr if isinstance(other, AnalyticExpression) else other
         return AnalyticExpression(self.expr * other_expr)
 
@@ -830,6 +1655,8 @@ class AnalyticExpression(object):
         return self.__mul__(other)
 
     def __truediv__(self, other):
+        if isinstance(other, TruncatedSeries):
+            return NotImplemented  # the series handles it, and keeps its order
         other_expr = other.expr if isinstance(other, AnalyticExpression) else other
         return AnalyticExpression(self.expr / other_expr)
 
