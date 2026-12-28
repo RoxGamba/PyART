@@ -618,13 +618,17 @@ def _read_angle(chi, gamma, j, order):
 
 
 class LEOB:
-    r"""Nonspinning EOB model with an energy-dependent potential.
+    r"""Conservative, nonspinning sector of Lagrange EOB (LEOB).
 
-    This is the Lagrange-multiplier EOB approach of arXiv:2503.05487, without
-    spins. The potential :math:`A(u, \gamma)`, a PM series, enters the mass-shell
-    condition
+    The dynamics is encoded in an energy-dependent potential
+    :math:`A(u, \gamma)`, a PM series, through the mass-shell condition
 
     .. math:: -\gamma^2 / A + A\, p_r^2 + 1 + p_\varphi^2 u^2 = 0 .
+
+    This class relates the potential to the scattering angle, following
+    arXiv:2603.22467 (nonspinning limit of the LJBL gauge). The equations of
+    motion, spins, resummations, radiation reaction and waveform of the full
+    model of arXiv:2503.05487 are not implemented.
 
     Parameters
     ----------
