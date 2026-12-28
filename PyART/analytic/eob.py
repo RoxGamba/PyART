@@ -11,13 +11,11 @@ with G = c = 1.
 """
 
 import warnings
-from fractions import Fraction
 from functools import cached_property
-from math import comb, factorial
 
 import sympy as sp
 
-from .expr import AnalyticExpression, _resolve_symbol
+from .expr import AnalyticExpression, TruncatedSeries, _resolve_symbol
 
 
 def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
@@ -172,34 +170,6 @@ def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
     return [newtonian, first, second, third, fourth][: order + 1]
 
 
-def _multiply(a, b, n):
-    """Product of two series in e and exp(i E), through order e^n.
-
-    Series are ``{(power of e, power of exp(i E)): coefficient}`` dictionaries.
-    """
-    out = {}
-    for (i, p), c in a.items():
-        for (j, q), d in b.items():
-            if i + j <= n:
-                out[i + j, p + q] = out.get((i + j, p + q), 0) + c * d
-    return out
-
-
-def _sum_powers(a, coefficients, n):
-    """Series of sum_k c_k a^k, where a is of order e."""
-    out, power = {}, {(0, 0): Fraction(1)}
-    for c in coefficients:
-        for key, value in power.items():
-            out[key] = out.get(key, 0) + c * value
-        power = _multiply(power, a, n)
-    return out
-
-
-def _harmonic(a, p, n):
-    """Coefficients of e^0, ..., e^n in the harmonic p of a series."""
-    return [a.get((i, p), Fraction(0)) for i in range(n + 1)]
-
-
 def nonlocal_coefficients(nu="nu", max_power=6):
     r"""Contribution of the 4PN nonlocal-in-time Hamiltonian to the potentials.
 
@@ -233,126 +203,76 @@ def nonlocal_coefficients(nu="nu", max_power=6):
     if max_power < 4 or max_power % 2:
         raise ValueError("The highest power of p_r must be even, and at least 4.")
     nu = sp.Symbol(nu) if isinstance(nu, str) else nu
-    n, half = max_power, Fraction(1, 2)
+    n, half = max_power, sp.Rational(1, 2)
 
-    # Newtonian ellipse with a = 1 and eccentric anomaly E. The mean anomaly is
-    # E - e sin(E), with dl = r dE, and i sin(E) is used to have real numbers
-    e_cos = {(1, 1): half, (1, -1): half}
-    i_sin = {(0, 1): half, (0, -1): -half}
-    sin2 = {key: -c for key, c in _multiply(i_sin, i_sin, n).items()}
-    r = {(0, 0): Fraction(1), (1, 1): -half, (1, -1): -half}
-    log_r = _sum_powers(e_cos, [0] + [Fraction(-1, k) for k in range(1, n + 1)], n)
+    # Newtonian ellipse with a = 1, as a series in the eccentricity e. With E the
+    # eccentric anomaly and z = exp(i E), the mean anomaly is E - e sin(E), so that
+    # dl = r dE. Averages are given by the coefficients of z^0
+    e, z = sp.symbols("e z", positive=True)
+    log_n = sp.Dummy("log_n")
+
+    def series(expr):
+        return AnalyticExpression(sp.expand(expr)).to_series(e, n)
+
+    def harmonic(f, p):
+        """Series in e of the harmonic exp(i p E) of a function."""
+        terms = {
+            k: AnalyticExpression(c).series_coefficients(z).get(p, 0)
+            for k, c in f.coefficients.items()
+        }
+        return TruncatedSeries.from_coefficients(terms, e, n)
+
+    cos, i_sin = (z + 1 / z) / 2, (z - 1 / z) / 2
+    sin2 = -sp.expand(i_sin**2)
+    r = series(1 - e * cos)
+    log_r = r.log()
 
     def average(k, log=False):
         """Average of p_r^(2 k) u^(5 - k), with p_r = e sin(E) / r."""
-        power = k + 4  # of 1 / r, including dl = r dE
-        binomials = [comb(power + i - 1, i) for i in range(n + 1)]
-        integrand = _sum_powers(e_cos, binomials, n)
-        for _ in range(k):
-            integrand = _multiply(integrand, sin2, n)
-        if log:
-            integrand = _multiply(integrand, log_r, n)
-        return ([Fraction(0)] * (2 * k) + _harmonic(integrand, 0, n))[: n + 1]
+        integrand = r ** (-k - 4) * (e**2 * sin2) ** k  # including dl = r dE
+        return harmonic((integrand * log_r if log else integrand).truncate(n), 0)
 
     averages = [average(k) for k in range(n // 2 + 1)]
 
-    def match(series):
+    def match(target):
         """Combination of the averages that is equal to a series in e^2."""
         out = []
         for k, basis in enumerate(averages):
-            out.append(series[2 * k] / basis[2 * k])
-            series = [a - out[-1] * b for a, b in zip(series, basis)]
+            out.append(target.coefficient(2 * k) / basis.coefficient(2 * k))
+            target = target - basis * out[-1]
         return out
 
     # Harmonics of the quadrupole, x = cos(E) - e and y = sqrt(1 - e^2) sin(E)
-    x = {(0, 1): half, (0, -1): half, (1, 0): Fraction(-1)}
-    one_minus_e2 = {(0, 0): Fraction(1), (2, 0): Fraction(-1)}
-    xx, xy = _multiply(x, x, n), _multiply(x, i_sin, n)
-    yy, rr = _multiply(sin2, one_minus_e2, n), _multiply(r, r, n)
-    power_spectrum = {}
+    x = cos - e
+    components = (x**2, (1 - e**2) * sin2, x * i_sin, r.expr**2)
+    power = 0
     for p in range(1, n // 2 + 3):  # the others are of higher order
-        phase = {(1, 1): half * p, (1, -1): -half * p}
-        weight = _sum_powers(
-            phase, [Fraction(1, factorial(k)) for k in range(n + 1)], n
+        weight = series(p * e * i_sin).exp() * r
+        xx, yy, xy, rr = (
+            harmonic(weight * sp.expand(component), p) ** 2 for component in components
         )
-        weight = _multiply(weight, r, n)
-        squares = []
-        for component in (xx, yy, xy, rr):
-            harmonic = _harmonic(_multiply(component, weight, n), p, n)
-            harmonic = {(i, 0): c for i, c in enumerate(harmonic) if c}
-            squares.append(_multiply(harmonic, harmonic, n))
-        squares[2] = _multiply(squares[2], one_minus_e2, n)
-        xx2, yy2, xy2, rr2 = (_harmonic(square, 0, n) for square in squares)
-        power_spectrum[p] = [
-            p**6 * (a + b + 2 * c - d / 3) for a, b, c, d in zip(xx2, yy2, xy2, rr2)
-        ]
+        spectrum = xx + yy + xy * (2 - 2 * e**2) - rr / 3
+        logarithm = sp.EulerGamma + log_n
+        logarithm += sum(m * sp.log(q) for q, m in sp.factorint(2 * p).items())
+        power = spectrum * (p**6 * logarithm) + power
 
-    def total(weights):
-        """Sum over harmonics, times 8 / 5 as H_eff is half of the corrections."""
-        return [
-            Fraction(8, 5) * sum(weights[p] * s[i] for p, s in power_spectrum.items())
-            for i in range(n + 1)
-        ]
-
-    # ln(n) = -3/2 ln(a) fixes the logarithms, which only appear in A and D
-    unit = dict.fromkeys(power_spectrum, 1)
-    logs = [-Fraction(3, 2) * c for c in match(total(unit))]
+    # H_eff is half of the corrections, hence the factor 8 / 5. ln(n) is equal to
+    # -3/2 ln(a): it fixes the logarithms, which only appear in A and D
+    target = power * sp.Rational(8, 5)
+    logs = [-3 * half * c.coeff(log_n) for c in map(sp.expand, match(target))]
     assert not any(logs[2:])
-    from_logs = [
-        -logs[0] * a - logs[1] * d for a, d in zip(average(0, True), average(1, True))
-    ]
-    pieces = [(sp.Integer(1), match(from_logs)), (sp.EulerGamma, match(total(unit)))]
-    exponents = {p: sp.factorint(2 * p) for p in power_spectrum}
-    for prime in sorted(set().union(*exponents.values())):
-        weights = {p: factors.get(prime, 0) for p, factors in exponents.items()}
-        pieces.append((sp.log(prime), match(total(weights))))
-
-    def rational(c):
-        return sp.Rational(c.numerator, c.denominator)
-
-    values = [
-        nu * sp.Add(*[rational(c[k]) * constant for constant, c in pieces])
-        for k in range(n // 2 + 1)
-    ]
+    from_logs = average(0, True) * -logs[0] - average(1, True) * logs[1]
+    values = match(target + from_logs)
+    values = [nu * sp.expand(c).coeff(log_n, 0) for c in values]
     # The matching gives the expansion of 1 / D, and logarithms of r = 1 / u
     out = {
         "a5": values[0],
-        "a5_log": -rational(logs[0]) * nu,
+        "a5_log": -logs[0] * nu,
         "d4": -values[1],
-        "d4_log": rational(logs[1]) * nu,
+        "d4_log": logs[1] * nu,
     }
     out.update({f"q_{2 * k}_{5 - k}": values[k] for k in range(2, n // 2 + 1)})
     return out
-
-
-# In the canonical transformation, the series in 1/c^2 are lists of coefficients
-# that belong to a polynomial ring in all the unknowns. This is much faster than
-# working with symbolic expressions.
-
-
-def _mul(a, b):
-    """Product of two PN series of the same length."""
-    return [sum(a[i] * b[k - i] for i in range(k + 1)) for k in range(len(a))]
-
-
-def _pow(a, exponent):
-    """Power of a PN series that starts with 1 (J.C.P. Miller's recurrence)."""
-    out = [a[0]]
-    for k in range(1, len(a)):
-        out.append(
-            sum(
-                a[i]
-                * out[k - i]
-                * sp.QQ.from_sympy(sp.Rational(exponent * i - k + i, k))
-                for i in range(1, k + 1)
-            )
-        )
-    return out
-
-
-def _shift(a, n=1):
-    """Multiply a PN series by 1/c^(2 n), keeping its length."""
-    return ([a[0] * 0] * n + a)[: len(a)]
 
 
 # ---------------------------------------------------------------------------
@@ -539,21 +459,22 @@ def tail_series(ell, emm, energy=0, order=3, x="x"):
     x = _resolve_symbol(x, energy.expr)
 
     # z = -2 i khat, with khat = m Omega E
-    z = ((1 + energy) * -2 * sp.I * emm * x ** sp.Rational(3, 2)).expand()
+    z = -2 * sp.I * emm * x ** sp.Rational(3, 2)
+    z = (1 + energy).expand().to_series(x) * z
 
     # log[Gamma(ell + 1 + z) / Gamma(ell + 1)] = sum_k psi^(k - 1)(ell + 1) z^k / k!
-    linear = (
+    exponent = z * (
         sp.harmonic(ell)
         - sp.EulerGamma
         + sp.pi * sp.I / 2
         - (sp.Rational(11, 12) - sp.EulerGamma + sp.log(sp.Rational(emm, 2)))
     )
-    exponent = z * linear
+    power = z.truncate(order)
     for k in range(2, int(2 * order) // 3 + 1):
+        power = power * z
         polygamma = sp.zeta(k) - sp.harmonic(ell, k)
-        term = z.series_pow(k, x, order) * polygamma / k
-        exponent += term * sp.Integer(-1) ** k
-    return exponent.expand().series_exp(x, order)
+        exponent = exponent + power * ((-1) ** k * polygamma / k)
+    return exponent.truncate(order).exp().to_expression()
 
 
 def _divide_mode(hlm, factors, order=3, x="x"):
@@ -584,29 +505,28 @@ def _divide_mode(hlm, factors, order=3, x="x"):
     order = _check_order(order)
     hlm = AnalyticExpression(getattr(hlm, "expr", hlm))
     x = _resolve_symbol(x, hlm.expr)
-    factors = [AnalyticExpression(getattr(f, "expr", f)) for f in factors]
-    start = sum(min(f.series_coefficients(x), default=0) for f in factors)
+    known = hlm.expand().to_series(x)
+    product = AnalyticExpression(1).to_series(x)
+    for factor in factors:
+        factor = AnalyticExpression(getattr(factor, "expr", factor)).to_series(x)
+        relative = factor.truncate((factor.leading_power or 0) + order)
+        product = product * relative
+    start = product.leading_power
 
-    known = hlm.series_coefficients(x)
-    if known and min(known) < start:
+    if known.leading_power is not None and known.leading_power < start:
         raise ValueError("The factors are of higher order than the mode.")
-    if known and max(known) < start + order:
+    last = max(known.coefficients, default=start + order)
+    if last < start + order:
         warnings.warn(
-            f"The mode has no terms beyond relative {max(known) - start}PN order: "
-            "the residual is incomplete at higher orders, unless they vanish.",
+            f"The mode has no terms beyond relative {last - sp.Rational(start)}PN "
+            "order: the residual is incomplete at higher orders, unless they vanish.",
             stacklevel=2,
         )
-
-    # Divide by the leading terms first, so that all series start from x^0
-    residual = hlm
-    for factor in factors:
-        lead = min(factor.series_coefficients(x), default=0)
-        inverse = (factor / x**lead).expand().series_pow(-1, x, order)
-        residual = (residual / x**lead).expand().series_mul(inverse, x, order)
+    residual = (known / product).truncate(order)
 
     # The mass ratio can appear in the denominator (e.g. 1 - 3 nu)
     terms = []
-    for power, coefficient in residual.series_coefficients(x).items():
+    for power, coefficient in residual.coefficients.items():
         if sp.fraction(sp.together(coefficient))[1].free_symbols:
             coefficient = sp.cancel(sp.together(coefficient))
             numerator, denominator = sp.fraction(coefficient)
@@ -614,6 +534,169 @@ def _divide_mode(hlm, factors, order=3, x="x"):
                 coefficient = sp.expand(numerator / denominator)
         terms.append(coefficient * x**power)
     return AnalyticExpression(sp.Add(*terms), var=None if terms else x)
+
+
+# ---------------------------------------------------------------------------
+# Scattering angle
+# ---------------------------------------------------------------------------
+def _radial_integral(b, c, k):
+    r"""Finite part of the integrals in the PM expansion of the scattering angle.
+
+    Expanding :math:`p_r = (p_\infty^2 - L + W)^{1/2}` in W, where
+    :math:`L = j^2 u^2`, a term :math:`u^b L^c` of :math:`W^k` contributes to
+    :math:`\chi = -\pi - 2 \int du\, u^{-2}\, \partial_j p_r` with the
+    result of this function times :math:`p_\infty^{b + 2 c - 2 k} / j^b`. The
+    integrals are defined by analytic continuation, i.e. with Hadamard's finite
+    part (Damour and Schaefer 1988).
+    """
+    half = sp.Rational(1, 2)
+    if b == 1:
+        # Limit of (b - 1) Gamma[c + (b - 1) / 2]
+        integral = sp.Integer(2 if c == 0 else 0)
+    else:
+        start, end = c + sp.Rational(b - 1, 2), 3 * half - k
+        total = start + end
+        if total.is_Integer and total <= 0:
+            return sp.Integer(0)
+        integral = (b - 1) * sp.gamma(start) * sp.gamma(end) / sp.gamma(total)
+    return sp.binomial(half, k) * integral
+
+
+def _angle_coefficients(p_r2, L, gamma, order):
+    r"""PM coefficients of the scattering angle, from the mass-shell condition.
+
+    Parameters
+    ----------
+    p_r2 : TruncatedSeries
+        Squared radial momentum, as a series in u. Its coefficients can contain
+        the symbol ``L``, which stands for the zeroth-order term
+        :math:`j^2 u^2`.
+    L, gamma : sympy.Symbol
+        See above, and the effective energy.
+    order : int
+        PM order.
+
+    Returns
+    -------
+    list[sympy.Expr]
+        Coefficients of :math:`1/j, 1/j^2, \ldots`
+    """
+    p_inf2 = gamma**2 - 1
+    if sp.expand(p_r2.coefficient(0) - (p_inf2 - L)) != 0:
+        raise ValueError("The potentials must vanish at infinity.")
+    W = (p_r2 - (p_inf2 - L)).truncate(order)
+    chi, W_power = [sp.Integer(0)] * (order + 1), 1
+    for k in range(1, order + 1):
+        W_power = (W * W_power).truncate(order)
+        for b, coefficient in W_power.coefficients.items():
+            for (c,), value in sp.Poly(coefficient, L).terms():
+                integral = _radial_integral(int(b), c, k)
+                chi[int(b)] += integral * value * p_inf2 ** (c - k)
+    out = []
+    for n, value in enumerate(chi[1:], start=1):
+        value, power = sp.factor(sp.together(value)), sp.Rational(n, 2)
+        # Collect the powers of gamma^2 - 1 = (gamma - 1) (gamma + 1)
+        factors = value.as_powers_dict()
+        exponent = factors.get(gamma - 1, 0)
+        if exponent == factors.get(gamma + 1, 0):
+            value = value / ((gamma - 1) * (gamma + 1)) ** exponent
+            power += exponent
+        out.append(value * p_inf2**power)
+    return out
+
+
+def _read_angle(chi, gamma, j, order):
+    """Return the PM coefficients of an angle, checking that there are enough."""
+    chi = AnalyticExpression(getattr(chi, "expr", chi))
+    gamma, j = _resolve_symbol(gamma, chi.expr), _resolve_symbol(j, chi.expr)
+    known = {-power: c for power, c in chi.series_coefficients(j).items()}
+    if any(power <= 0 for power in known):
+        raise ValueError(f"The scattering angle is not a series in 1/{j}.")
+    if any(power not in known for power in range(1, order + 1)):
+        raise ValueError(f"The scattering angle is needed through 1/{j}^{order}.")
+    return [known[power] for power in range(1, order + 1)], gamma
+
+
+class LEOB:
+    r"""Nonspinning EOB model with an energy-dependent potential.
+
+    This is the Lagrange-multiplier EOB approach of arXiv:2503.05487, without
+    spins. The potential :math:`A(u, \gamma)`, a PM series, enters the mass-shell
+    condition
+
+    .. math:: -\gamma^2 / A + A\, p_r^2 + 1 + p_\varphi^2 u^2 = 0 .
+
+    Parameters
+    ----------
+    potential : AnalyticExpression or sympy.Expr
+        The potential, through the PM order of interest.
+    u, gamma : str or sympy.Symbol, optional
+        Its variables: the inverse separation, and the effective energy per unit
+        reduced mass.
+    """
+
+    def __init__(self, potential, u="u", gamma="gamma"):
+        self.A = AnalyticExpression(getattr(potential, "expr", potential))
+        self.u = _resolve_symbol(u, self.A.expr)
+        self.gamma = _resolve_symbol(gamma, self.A.expr)
+
+    @classmethod
+    def from_scattering_angle(cls, chi, order, gamma="gamma", j="j", u="u"):
+        r"""Find the potential that gives a scattering angle.
+
+        Parameters
+        ----------
+        chi : AnalyticExpression or sympy.Expr
+            Scattering angle, as a series in ``1/j``. The coefficients can be
+            any functions of ``gamma``, or symbols.
+        order : int
+            PM order of the potential.
+        gamma, j, u : str or sympy.Symbol, optional
+            Effective energy, angular momentum in units of :math:`G M \mu`, and
+            inverse separation.
+
+        Returns
+        -------
+        LEOB
+            Model whose potential reproduces the angle.
+        """
+        target, gamma = _read_angle(chi, gamma, j, order)
+        u = sp.Symbol(u) if isinstance(u, str) else u
+        unknown = sp.Dummy("a")
+        potential = sp.Integer(1)
+        for n, value in enumerate(target, start=1):
+            trial = cls(potential + unknown * u**n, u, gamma)
+            # The unknown appears linearly
+            angle = sp.expand(trial._angle(n)[-1])
+            slope = sp.factor(sp.together(angle.coeff(unknown, 1)))
+            rest = value - sp.factor(sp.together(angle.coeff(unknown, 0)))
+            potential += sp.together(sp.expand(rest / slope)) * u**n
+        return cls(potential, u, gamma)
+
+    def _angle(self, order):
+        L = sp.Dummy("L")
+        A = self.A.truncate(self.u, order).to_series(self.u, order)
+        p_r2 = self.gamma**2 / A**2 - (1 + L) / A
+        return _angle_coefficients(p_r2, L, self.gamma, order)
+
+    def scattering_angle(self, order, j="j"):
+        r"""Scattering angle, as a PM expansion.
+
+        Parameters
+        ----------
+        order : int
+            PM order, i.e. highest power of 1/j.
+        j : str or sympy.Symbol, optional
+            Angular momentum in units of :math:`G M \mu`.
+
+        Returns
+        -------
+        AnalyticExpression
+            Scattering angle.
+        """
+        j = sp.Symbol(j) if isinstance(j, str) else j
+        terms = [c / j**n for n, c in enumerate(self._angle(order), start=1)]
+        return AnalyticExpression(sp.Add(*terms))
 
 
 class EOB:
@@ -687,6 +770,133 @@ class EOB:
     # ------------------------------------------------------------------
     # Mapping
     # ------------------------------------------------------------------
+    @classmethod
+    def from_scattering_angle(cls, chi, order=2, nu="nu", gamma="gamma", j="j"):
+        r"""Find the potentials that give a scattering angle.
+
+        The angle is gauge invariant, so that no canonical transformation is
+        needed: the potentials follow from matching the PN expansion of each
+        coefficient of its PM expansion (https://arxiv.org/abs/1609.00354).
+
+        Parameters
+        ----------
+        chi : AnalyticExpression or sympy.Expr
+            Conservative scattering angle, as a series in ``1/j`` through
+            ``1/j^(order + 1)``. It can be exact in ``gamma``, or PN expanded.
+        order : int, optional
+            PN order, at most 3. From 4PN on, tails make the dynamics
+            nonlocal in time: the potentials for scattering would not be valid
+            for bound orbits, and conversely. Default is 2.
+        nu, gamma, j : str or sympy.Symbol, optional
+            Symmetric mass ratio, effective energy per unit reduced mass
+            (equal to the relative Lorentz factor of the incoming bodies), and
+            angular momentum in units of :math:`G M \mu`.
+
+        Returns
+        -------
+        EOB
+            Model with the potentials found, in the same gauge as the others.
+        """
+        if order not in range(1, 4):
+            raise ValueError("The PN order must be 1, 2 or 3.")
+        target, gamma = _read_angle(chi, gamma, j, order + 1)
+        model = cls(order=order, nu=nu)
+        model.hamiltonian_adm = None
+
+        # p_inf^n chi_n is a series in p_inf^2, i.e. in PN orders
+        p = sp.Dummy("p", positive=True)
+        size = 2 * order
+        expanded = []
+        for n, value in enumerate(target, start=1):
+            value = sp.powdenest(value.subs(gamma, sp.sqrt(1 + p**2)), force=True)
+            value = AnalyticExpression(sp.expand(value * p**n), var=p)
+            value = value.truncate(p, size).to_series(p, size)
+            if any(power < 0 or power % 2 for power in value.coefficients):
+                raise ValueError("The angle has terms that are not conservative.")
+            expanded.append(value)
+
+        # Unknown potentials. In our gauge there is no 1PN term in D
+        names = {0: ["a1"], 1: ["a2"]}
+        for n in range(2, order + 1):
+            names[n] = [f"a{n + 1}", f"d{n}"]
+            names[n] += ["q_{}_{}".format(*t) for t in cls._q_terms(n)]
+        unknowns = {name: sp.Dummy(name) for n in names for name in names[n]}
+        model.coefficients = {**unknowns, "d1": sp.Integer(0)}
+        L = sp.Dummy("L")
+        angle = _angle_coefficients(
+            model._mass_shell(order + 1, L, gamma), L, gamma, order + 1
+        )
+        equations = {n: [] for n in names}
+        for n, (value, known) in enumerate(zip(angle, expanded), start=1):
+            value = value * p**n / (gamma**2 - 1) ** sp.Rational(n, 2)
+            value = sp.expand(
+                sp.cancel(value.subs(gamma, sp.sqrt(1 + p**2)) * p ** (2 * n))
+            )
+            value = sp.expand(value / p**n)
+            mismatch = AnalyticExpression(value, var=p).to_series(p, size) - known
+            for k in names:
+                equations[k].append(mismatch.coefficient(2 * k))
+
+        solution = {}
+        for n in names:
+            symbols = [unknowns[name] for name in names[n]]
+            system = [sp.expand(e.subs(solution)) for e in equations[n]]
+            found = sp.solve([e for e in system if e != 0], symbols, dict=True)
+            if len(found) != 1 or set(found[0]) != set(symbols):
+                raise ValueError(f"No EOB model gives this angle at {n}PN order.")
+            solution.update({k: sp.factor(sp.expand(v)) for k, v in found[0].items()})
+        model.coefficients = {
+            **{name: solution[symbol] for name, symbol in unknowns.items()},
+            "d1": sp.Integer(0),
+            # The energy map is part of the definition of the angle
+            **{f"alpha{n}": sp.Integer(0) for n in range(2, order + 1)},
+            "alpha1": model.nu / 2,
+        }
+        return model
+
+    def _mass_shell(self, order, L, gamma):
+        """Squared radial momentum as a series in u, with L = p_phi^2 u^2."""
+        u, p_r = sp.Dummy("u", positive=True), sp.Dummy("p_r")
+        A = self.A(u).truncate(u, order).to_series(u, order)
+        D = self.D(u).truncate(u, order).to_series(u, order)
+        Q = sp.Poly(self.Q(u, p_r).expr, p_r)
+        geodesic = gamma**2 / A - 1 - L
+        p_r2 = geodesic * D / A
+        # Q starts at u^2, so that each iteration gains two orders
+        for _ in range(order // 2):
+            correction = 0
+            for (power,), coefficient in Q.terms():
+                correction = p_r2 ** (power // 2) * coefficient + correction
+            p_r2 = (geodesic - correction) * D / A
+        return p_r2.truncate(order)
+
+    def scattering_angle(self, order=None, gamma="gamma", j="j"):
+        r"""Scattering angle, as a PM expansion.
+
+        Parameters
+        ----------
+        order : int, optional
+            PM order, i.e. highest power of 1/j. By default, the highest one
+            to which all the terms of the potentials contribute, n + 1 for a
+            nPN model. The n-th PM coefficient is only accurate
+            through the PN order of the model.
+        gamma, j : str or sympy.Symbol, optional
+            Effective energy per unit reduced mass, and angular momentum in
+            units of :math:`G M \mu`.
+
+        Returns
+        -------
+        AnalyticExpression
+            Scattering angle of the model, exact in ``gamma``.
+        """
+        if any(name.endswith("_log") for name in self.coefficients):
+            raise ValueError("Logarithms are not supported: use at most 3PN order.")
+        order = self.order + 1 if order is None else order
+        gamma, j = (sp.Symbol(s) if isinstance(s, str) else s for s in (gamma, j))
+        L = sp.Dummy("L")
+        angle = _angle_coefficients(self._mass_shell(order, L, gamma), L, gamma, order)
+        return AnalyticExpression(sp.Add(*[c / j**n for n, c in enumerate(angle, 1)]))
+
     @staticmethod
     def _generating_terms(n):
         """Exponents (of P^2, n.P, u) of the nPN terms of G / (q.P)."""
@@ -734,126 +944,83 @@ class EOB:
             names += [f"{name}_log" for name in names]
         names.append(f"alpha{n}")
         unknowns = [sp.Dummy(name) for name in names]
-
-        P2, nP, u, log_u = (sp.Dummy(s) for s in ("P2", "nP", "u", "log_u"))
-        parameters = set().union(*[h.free_symbols for h in self.hamiltonian_adm])
-        parameters = sorted(
-            {s for s in parameters if s.name not in ("p2", "np2", "u")} | {self.nu},
-            key=lambda s: s.name,
+        value = {**known, **dict(zip(names, unknowns))}
+        P2, nP, u, log_u, eps = (
+            sp.Dummy(s) for s in ("P2", "nP", "u", "log_u", "1/c^2")
         )
-        # Constants such as pi are generators of the ring too
-        constants = sorted(
-            set().union(*[h.atoms(sp.NumberSymbol) for h in self.hamiltonian_adm]),
-            key=str,
-        )
-        ring = sp.QQ[tuple([P2, nP, u, log_u] + unknowns + parameters + constants)]
-        elem = ring.from_sympy
-        value = {name: elem(sp.expand(v)) for name, v in known.items()}
-        value.update({name: elem(s) for name, s in zip(names, unknowns)})
-        P2, nP, u, log_u = elem(P2), elem(nP), elem(u), elem(log_u)
-        zero, one = ring.zero, ring.one
-        size = n + 2  # the matching is done on H_eff^2, at order 1/c^(2 n + 2)
 
         def coefficient(name):
             """Coefficient of a term, including its logarithm.
 
             At the only order where they appear, log(1 / q) = log(1 / R).
             """
-            return value[name] + value.get(f"{name}_log", zero) * log_u
+            return value[name] + value.get(f"{name}_log", 0) * log_u
 
-        def pad(series):
-            return (list(series) + [zero] * size)[:size]
+        def series(expr):
+            return AnalyticExpression(sp.expand(expr)).to_series(eps, n)
 
         # G = (q.P) F(P^2, n.P, 1/q), with (n.P) = (q.P) / q
-        F, P2_F_P2, nP_F_nP, u_F_u = ([zero] * size for _ in range(4))
-        F_P2 = [zero] * size
-        F[0] = one
-        for k in range(1, n + 1):
-            for i, j, m in self._generating_terms(k):
-                name = f"g_{i}_{j}_{m}"
-                monomial = P2**i * nP**j * u**m
-                term = coefficient(name) * monomial
-                F[k] += term
-                P2_F_P2[k] += term * i
-                nP_F_nP[k] += term * j
-                u_F_u[k] += term * m + value.get(f"{name}_log", zero) * monomial
-                if i:
-                    F_P2[k] += coefficient(name) * i * P2 ** (i - 1) * nP**j * u**m
+        F = 1 + sum(
+            eps**k * coefficient(f"g_{i}_{j}_{m}") * P2**i * nP**j * u**m
+            for k in range(1, n + 1)
+            for i, j, m in self._generating_terms(k)
+        )
+        nP_F_nP = nP * sp.diff(F, nP)
+        u_F_u = u * sp.diff(F, u) + sp.diff(F, log_u)
+        F_P2 = series(sp.diff(F, P2))
 
         # p = dG/dq = Gs P + Gq n,  Q = dG/dP = q (Gs n + 2 F_P2 (n.P) P)
-        Gs = [a + b for a, b in zip(F, nP_F_nP)]
-        Gq = [-nP * (a + b) for a, b in zip(nP_F_nP, u_F_u)]
-        p2 = [
-            P2 * a + 2 * nP * b + c
-            for a, b, c in zip(_mul(Gs, Gs), _mul(Gs, Gq), _mul(Gq, Gq))
-        ]
-        np_adm = [nP * a + b for a, b in zip(Gs, Gq)]
-        np2 = _mul(np_adm, np_adm)
-        nP2 = nP**2
-        Q2 = [
-            a + 4 * nP2 * b + 4 * nP2 * P2 * c
-            for a, b, c in zip(_mul(Gs, Gs), _mul(Gs, F_P2), _mul(F_P2, F_P2))
-        ]
-        Q_dot_P = [nP * (a + 2 * b) for a, b in zip(Gs, P2_F_P2)]
-        U = [u * a for a in _pow(Q2, -sp.Rational(1, 2))]
-        pr2 = _mul(_mul(Q_dot_P, Q_dot_P), _pow(Q2, -1))
+        Gs, Gq = series(F + nP_F_nP), series(-nP * (nP_F_nP + u_F_u))
+        p2 = Gs**2 * P2 + Gs * Gq * (2 * nP) + Gq**2
+        np2 = (Gs * nP + Gq) ** 2
+        Q2 = Gs**2 + Gs * F_P2 * (4 * nP**2) + F_P2**2 * (4 * nP**2 * P2)
+        Q_dot_P = (Gs + F_P2 * (2 * P2)) * nP
+        U = Q2 ** sp.Rational(-1, 2) * u
+        pr2 = Q_dot_P**2 / Q2
 
         # Powers of 1/R carry as many powers of 1/c^2 in the potentials
-        U_powers = [pad([one])]
+        one = AnalyticExpression(1).to_series(eps)
+        U_powers = [one]
         for _ in range(n + 1):
-            U_powers.append(_mul(U_powers[-1], U))
-
-        def potential(letter, last):
-            out = pad([one])
-            for k in range(1, last + 1):
-                term = _shift(U_powers[k], k)
-                out = [o + coefficient(f"{letter}{k}") * t for o, t in zip(out, term)]
-            return out
-
-        A = potential("a", n + 1)
-        D = potential("d", n)
+            U_powers.append(U_powers[-1] * U * eps)
 
         # Effective side: A [1 + p_phi^2 u^2 + (A / D) p_r^2 + Q]
-        pphi2_u2 = [P2 * o - p for o, p in zip(pad([one]), pr2)]
-        kinetic = _mul(_mul(A, _pow(D, -1)), pr2)
-        bracket = [a + b for a, b in zip(pphi2_u2, kinetic)]
+        A, D = (
+            sum((U_powers[k] * coefficient(f"{letter}{k}") for k in terms), one)
+            for letter, terms in (("a", range(1, n + 2)), ("d", range(1, n + 1)))
+        )
+        bracket = P2 - pr2 + A.truncate(n) / D * pr2
         for order in range(3, n + 1):
             for i, j in self._q_terms(order):
-                term = U_powers[j]
-                for _ in range(i // 2):
-                    term = _mul(term, pr2)
-                term = _shift(term, order)
-                bracket = [
-                    b + coefficient(f"q_{i}_{j}") * t for b, t in zip(bracket, term)
-                ]
-        effective = _mul(A, [o + b for o, b in zip(pad([one]), _shift(bracket))])
+                term = U_powers[j] * coefficient(f"q_{i}_{j}") * eps ** (order - j)
+                bracket = bracket + term * pr2 ** (i // 2)
+        effective = A * (1 + bracket * eps)
 
         # Real side: (1 + H + alpha_1 H^2 + alpha_2 H^3 + ...)^2
-        H = [zero] * size
+        p2_powers, np2_powers = [one], [one]
+        for _ in range(n + 1):
+            p2_powers.append(p2_powers[-1] * p2)
+            np2_powers.append(np2_powers[-1] * np2)
+        H = 0
         for k, contribution in enumerate(self.hamiltonian_adm[: n + 1]):
             symbols = [
                 _resolve_symbol(name, contribution) for name in ("p2", "np2", "u")
             ]
-            log_symbol = sp.Dummy("log_u")
-            contribution = contribution.subs(sp.log(symbols[2]), log_symbol)
-            polynomial = sp.Poly(contribution, *symbols, log_symbol)
-            for (i, j, m, l), c in polynomial.terms():
-                term = pad([elem(sp.expand(c)) * u**m * log_u**l])
-                for factor, times in ((p2, i), (np2, j)):
-                    for _ in range(times):
-                        term = _mul(term, factor)
-                H = [a + b for a, b in zip(H, _shift(term, k))]
-        H = _shift(H)
-        mapped, H_power = [o + h for o, h in zip(pad([one]), H)], H
+            contribution = contribution.subs(sp.log(symbols[2]), log_u)
+            for (i, j, m), c in sp.Poly(contribution, *symbols).terms():
+                term = p2_powers[i].truncate(n) * np2_powers[j]
+                H = term * (c * u**m * eps ** (k + 1)) + H
+        H = H.truncate(n + 1)
+        mapped, H_power = 1 + H, H
         for k in range(1, n + 1):
-            H_power = _mul(H_power, H)
-            mapped = [a + value[f"alpha{k}"] * b for a, b in zip(mapped, H_power)]
+            H_power = H_power * H
+            mapped = mapped + H_power * value[f"alpha{k}"]
 
-        mismatch = [a - b for a, b in zip(effective, _mul(mapped, mapped))]
-        if any(m != zero for m in mismatch[:-1]):
+        # The matching is done on H_eff^2, at order 1/c^(2 n + 2)
+        mismatch = (effective - mapped.truncate(n + 1) ** 2).truncate(n + 1)
+        if mismatch.leading_power is not None and mismatch.leading_power <= n:
             raise ValueError("The Hamiltonian cannot be mapped at lower PN orders.")
-        generators = [ring.to_sympy(g) for g in (P2, nP, u, log_u)]
-        equations = sp.Poly(ring.to_sympy(mismatch[-1]), *generators).coeffs()
+        equations = sp.Poly(mismatch.coefficient(n + 1), P2, nP, u, log_u).coeffs()
         solution = sp.solve(equations, unknowns, dict=True)
         if len(solution) != 1:
             raise ValueError(f"The {n}PN Hamiltonian cannot be mapped to an EOB one.")
@@ -890,6 +1057,8 @@ class EOB:
         AnalyticExpression
             G, including the leading identity term q (n.P).
         """
+        if self.hamiltonian_adm is None:
+            raise ValueError("Models without ADM input have no generating function.")
         q, P2, nP = (sp.Symbol(s) if isinstance(s, str) else s for s in (q, P2, nP))
         bracket = sp.Integer(1)
         for n in range(1, self.order + 1):
@@ -975,43 +1144,38 @@ class EOB:
 
         # p_phi^2 u = -A' / (2 A + u A'). A is known to one order more than what
         # is needed here, and this is just enough for the energy
-        A = self.A(u)
-        dA = A.diff(u)
-        denominator = (A + dA * u / 2).expand().series_pow(-1, u, n)
-        j2u = (dA / -2).expand().series_mul(denominator, u, n)
+        A = self.A(u).to_series(u, n + 1)
+        dA = self.A(u).diff(u).to_series(u, n)
+        j2u = -dA / (2 * A + dA * u)
 
         # H_eff^2 = A (1 + p_phi^2 u^2), then the energy map
-        h_eff = A.series_mul((1 + j2u * u).expand(), u, n + 1)
-        h_eff = h_eff.series_pow(half, u, n + 1)
-        h = (1 + 2 * self.nu * (h_eff - 1)).expand().series_pow(half, u, n + 1)
-        energy = ((h - 1) / self.nu).expand()
+        h_eff = (A * (1 + j2u * u)) ** half
+        h = (1 + (h_eff - 1) * 2 * self.nu) ** half
 
         # Omega = A p_phi u^2 / (h H_eff), hence x / u = (...)^(1/3)
-        ratio = A.series_mul(A, u, n).series_mul(j2u, u, n)
-        for factor in (h, h_eff):
-            ratio = ratio.series_mul(factor.series_pow(-2, u, n), u, n)
-        ratio = ratio.series_pow(sp.Rational(1, 3), u, n)
+        ratio = (A**2 * j2u / (h * h_eff) ** 2) ** sp.Rational(1, 3)
 
-        def compose(series, t, order):
+        def compose(series, t):
             """Series in x of a series in u, with u = x t(x).
 
             Logarithms appear at the last order only, where log(u) = log(x).
             """
-            out, power, last = AnalyticExpression(0), AnalyticExpression(1), 0
-            for k, c in series.series_coefficients(u, order).items():
+            out, power, last = 0, AnalyticExpression(1).to_series(x), 0
+            for k, c in series.coefficients.items():
                 for _ in range(last, int(k)):
-                    power = power.series_mul(t, x, n)
+                    power = power * t * x
                 last = int(k)
-                out += (power * c.subs(sp.log(u), sp.log(x)) * x**k).expand()
-            return out.truncate(x, order)
+                out = power * c.subs(sp.log(u), sp.log(x)) + out
+            return out.truncate(series.order)
 
         # Invert x = u ratio(u). Each iteration gains one order
-        t = AnalyticExpression(1)
-        for _ in range(n):
-            t = compose(ratio, t, n).series_pow(-1, x, n)
+        t = AnalyticExpression(1).to_series(x)
+        for k in range(1, n + 1):
+            t = 1 / compose(ratio.truncate(k), t)
 
-        momentum = compose(j2u, t, n).series_mul(t.series_pow(-1, x, n), x, n)
-        return compose(energy, t, n + 1), momentum.series_pow(half, x, n), x
+        energy = compose((h - 1) / self.nu, t)
+        momentum = (compose(j2u, t) / t) ** half
+        return energy.to_expression(), momentum.to_expression(), x
 
     def circular_energy(self, x="x"):
         r"""Binding energy along circular orbits, PN expanded.
@@ -1186,13 +1350,14 @@ class EOB:
         order = _check_order(order)
         residual = AnalyticExpression(getattr(residual, "expr", residual))
         x = _resolve_symbol(x, residual.expr)
-        coefficients = residual.series_coefficients(x)
-        lead = coefficients.get(0, sp.Integer(0))
-        if min(coefficients, default=0) < 0 or lead == 0 or lead.has(sp.I):
+        residual = residual.to_series(x, order)
+        lead = residual.coefficients.get(0, sp.Integer(0))
+        if residual.leading_power != 0 or lead.has(sp.I):
             raise ValueError(
                 "The leading term of the residual must be real and nonzero."
             )
-        logarithm = (residual / lead).expand().series_log(x, order).expand()
+        logarithm = (residual / lead).log().to_expression()
         real = logarithm.subs(sp.I, 0)
         phase = ((logarithm - real) / sp.I).expand()
-        return (real.series_exp(x, order) * lead).expand(), phase
+        amplitude = real.to_series(x, order).exp() * lead
+        return amplitude.to_expression(), phase

@@ -264,38 +264,76 @@ def test_sympy_functions_accept_the_wrapper():
     assert negative.expr == -1 - x
 
 
-def test_series_operations():
+def test_truncated_series():
     x, a = sp.symbols("x a")
     half = sp.Rational(1, 2)
     first = AnalyticExpression(2 * x + a * x ** (5 * half) + x**3 * sp.log(x))
     second = AnalyticExpression(1 - 3 * sp.sqrt(x) + sp.pi * x)
-
-    def through(expr, order):
-        terms = sp.Add.make_args(sp.expand(expr))
-        return sum(t for t in terms if t.as_powers_dict()[x] <= order)
-
     assert first.series_coefficients("x") == {1: 2, 5 * half: a, 3: sp.log(x)}
     assert first.series_coefficients("x", order=1) == {1: 2}
-    product = first.series_mul(second, "x", 3)
-    assert sp.expand(product.expr - through(first.expr * second.expr, 3)) == 0
+    f, g = first.to_series("x", 3), second.to_series("x")
+
+    def same(series, expr):
+        return sp.simplify(sp.expand(series.expr - expr)) == 0
+
+    # Products keep track of the order
+    product = f * g
+    assert product.order == 3
+    terms = sp.Add.make_args(sp.expand(first.expr * second.expr))
+    assert same(product, sum(t for t in terms if t.as_powers_dict()[x] <= 3))
+    assert same(f - g + 2 * x, first.expr - second.expr + 2 * x)
+    assert (f * x).order == 4 and (f / x).order == 2
+    assert (f * f).order == 4 and (1 / f).order == 1 and (f**half).order == 5 * half
+
+    # SymPy operands can be on either side
+    for mixed in (a * f, f * a, a + f, f + a, a - f, f - a, a / f, f / a):
+        assert type(mixed) is type(f)
+    assert same(a * f - f * a, 0) and same((a - f) + (f - a), 0)
 
     # Inverse and roots, with a leading power
-    inverse = first.series_pow(-1, "x", 1)
-    assert sp.expand(inverse.series_mul(first, "x", 2).expr) == 1
-    root = first.series_pow(half, "x", 2 + half)
-    assert sp.expand(root.series_mul(root, "x", 3).expr - first.expr) == 0
+    assert same(f / f, 1) and (f / f).order == 2
+    assert same(f**half * f**half, first.expr)
+    assert same((1 / f) * f, 1)
+    # A coefficient that is not a number can be inverted too
+    h = AnalyticExpression(a * x + x**2).to_series("x", 3)
+    assert same(1 / h, 1 / (a * x) - 1 / a**2 + x / a**3)
 
     # Exponential and logarithm, against SymPy
     v = sp.Symbol("v", positive=True)
-    in_v = second.expr.subs(x, v**2)
-    for method, function in (("series_exp", sp.exp), ("series_log", sp.log)):
-        got = getattr(second, method)("x", 2).expr.subs(x, v**2)
-        expected = function(in_v).series(v, 0, 5).removeO()
+    for method, function in (("exp", sp.exp), ("log", sp.log)):
+        got = getattr(g.truncate(1), method)().expr.subs(x, v**2)
+        expected = function(second.expr.subs(x, v**2)).series(v, 0, 3).removeO()
         assert sp.simplify(sp.expand(got - expected)) == 0
-    logarithm = (first / x).expand().series_log("x", 2)
-    assert sp.expand(logarithm.series_exp("x", 2).expr.expand() - first.expr / x) == 0
+    assert same((f / x).log().exp(), first.expr / x)
+    complex_series = AnalyticExpression(sp.I * x).to_series("x", 3)
+    assert same(complex_series**2, -(x**2))
+    assert same(complex_series.exp(), 1 + sp.I * x - x**2 / 2 - sp.I * x**3 / 6)
 
     with pytest.raises(ValueError, match="truncate"):
-        AnalyticExpression(sp.sqrt(1 + x)).series_pow(2, "x", 2)
+        AnalyticExpression(sp.sqrt(1 + x)).to_series("x", 2)
+    with pytest.raises(ValueError, match="truncate"):
+        g**-1
     with pytest.raises(ValueError, match="vanishes"):
-        AnalyticExpression(0, var=x).series_pow(-1, "x", 2)
+        1 / AnalyticExpression(0, var=x).to_series("x", 2)
+    with pytest.raises(ValueError, match="only known"):
+        f.coefficient(4)
+
+
+def test_truncate_pm():
+    u, j, p, g = sp.symbols("u j p gamma")
+    kinetic = j**2 * u**2
+    # The centrifugal term is of order G^0
+    expr = AnalyticExpression(1 + kinetic + u + u * kinetic + u**2 + u**2 * sp.log(u))
+    assert sp.expand(expr.truncate_pm(1).expr - (1 + kinetic + u + u * kinetic)) == 0
+    assert sp.expand(expr.truncate_pm(2).expr - expr.expr) == 0
+    # Non-polynomial functions are expanded
+    metric = AnalyticExpression(g**2 / (1 - 2 * u) ** 2 - (1 + kinetic) / (1 - 2 * u))
+    expected = g**2 * (1 + 4 * u) - (1 + kinetic) * (1 + 2 * u)
+    assert sp.expand(metric.truncate_pm(1).expr - expected) == 0
+    # Scattering angles are series in 1 / j
+    assert AnalyticExpression(1 / j + 2 / j**2).truncate_pm(1).expr == 1 / j
+    # General weights, here for a PN counting
+    hamiltonian = AnalyticExpression(sp.sqrt(1 + p**2) * (1 - u))
+    pn = hamiltonian.truncate_weighted({"u": 1, "p": sp.Rational(1, 2)}, 2)
+    expected = 1 + p**2 / 2 - u - p**4 / 8 - u * p**2 / 2
+    assert sp.expand(pn.expr - expected) == 0

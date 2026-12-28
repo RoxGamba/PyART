@@ -9,6 +9,7 @@ import sympy as sp
 from PyART.analytic import (
     AnalyticExpression,
     EOB,
+    LEOB,
     CoordsChange,
     PNPedia,
 )
@@ -489,3 +490,75 @@ def test_effective_energy_inverts_eob_map():
     h_eff = sp.Symbol("h_eff", positive=True)
     energy = sp.sqrt(1 + 2 * nu * (h_eff - 1)) - 1
     assert is_zero(effective_energy(energy, nu) - h_eff)
+
+
+def angle_3pm(gamma, j):
+    """Conservative 3PM angle, from the LEOB potential given in arXiv:2603.22467."""
+    h = sp.sqrt(1 + 2 * nu * (gamma - 1))
+    p2 = gamma**2 - 1
+    a2 = 3 * (h - 1) * (5 * gamma**2 - 1) / (h * (3 * gamma**2 - 1))
+    polynomial = 1 - 14 * gamma**2 + 61 * gamma**4 - 88 * gamma**6 + 40 * gamma**8
+    a3 = 9 * h * (1 - h) * polynomial
+    polynomial = 50 * gamma - 72 * gamma**3 - 6 * gamma**5 + 28 * gamma**7
+    a3 += 2 * nu * (3 * gamma**2 - 1) * polynomial
+    logarithm = sp.asinh(sp.sqrt((gamma - 1) / 2)) * sp.sqrt(p2)
+    polynomial = 3 + 9 * gamma**2 - 16 * gamma**4 + 4 * gamma**6
+    a3 += 24 * nu * (3 * gamma**2 - 1) * polynomial * logarithm
+    a3 /= h**2 * p2**2 * (1 - 7 * gamma**2 + 12 * gamma**4)
+    return LEOB(1 - 2 * u + a2 * u**2 + a3 * u**3).scattering_angle(3, j=j)
+
+
+def test_eob_from_published_scattering_angle():
+    """No input from the ADM Hamiltonian is used here."""
+    gamma, j = sp.symbols("gamma j")
+    angle = angle_3pm(gamma, j)
+    coefficients = angle.series_coefficients(j)
+    h = sp.sqrt(1 + 2 * nu * (gamma - 1))
+    expected = 2 * (2 * gamma**2 - 1) / sp.sqrt(gamma**2 - 1)
+    assert sp.simplify(coefficients[-1] - expected) == 0
+    expected = 3 * sp.pi * (5 * gamma**2 - 1) / (4 * h)
+    assert sp.simplify(coefficients[-2] - expected) == 0
+
+    model, reference = EOB.from_scattering_angle(angle, order=2), EOB(order=2)
+    for name, value in model.coefficients.items():
+        assert is_zero(value - reference.coefficients[name]), name
+    assert is_zero(model.circular_energy().expr - reference.circular_energy().expr)
+    with pytest.raises(ValueError, match="generating function"):
+        model.generating_function()
+
+
+def test_3pn_scattering_angle_round_trip(eob):
+    angle = eob.scattering_angle()
+    model = EOB.from_scattering_angle(angle, order=3)
+    for name, value in model.coefficients.items():
+        assert is_zero(value - eob.coefficients[name]), name
+
+
+def test_leob_from_scattering_angle():
+    """Appendix B of arXiv:2603.22467, for generic angles."""
+    gamma, j, c2, c3 = sp.symbols("gamma j chi2 chi3")
+    p2 = gamma**2 - 1
+    angle = 2 * (2 * gamma**2 - 1) / sp.sqrt(p2) / j + c2 / j**2 + c3 / j**3
+    potential = LEOB.from_scattering_angle(angle, 3).A.series_coefficients("u")
+    a2 = (4 * c2 / sp.pi + 3 - 15 * gamma**2) / (1 - 3 * gamma**2)
+    denominator = p2**2 * (12 * gamma**4 - 7 * gamma**2 + 1)
+    a3 = -R(3, 2) * (3 * gamma**2 - 1) * p2 ** R(3, 2) * c3
+    a3 += 12 * (8 * gamma**6 - 16 * gamma**4 + 9 * gamma**2 - 1) * c2 / sp.pi
+    a3 -= 168 * gamma**8 - 368 * gamma**6 + 249 * gamma**4 - 51 * gamma**2 + 4
+    for power, value in {0: 1, 1: -2, 2: a2, 3: a3 / denominator}.items():
+        assert sp.simplify(potential[power] - value) == 0
+
+
+def test_scattering_angle_validation(eob, eob_4pn):
+    gamma, j = sp.symbols("gamma j")
+    with pytest.raises(ValueError, match="at most 3PN"):
+        eob_4pn.scattering_angle()
+    with pytest.raises(ValueError, match="must be 1, 2 or 3"):
+        EOB.from_scattering_angle(1 / j, order=4)
+    with pytest.raises(ValueError, match="needed through"):
+        EOB.from_scattering_angle(1 / j, order=2)
+    angle = eob.scattering_angle(3).expr
+    with pytest.raises(ValueError, match="No EOB model"):
+        EOB.from_scattering_angle(2 * angle, order=2)
+    with pytest.raises(ValueError, match="not conservative"):
+        EOB.from_scattering_angle(angle + 1 / j**3, order=2)
