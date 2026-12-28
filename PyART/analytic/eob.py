@@ -15,7 +15,15 @@ from functools import cached_property
 import sympy as sp
 
 from .expr import AnalyticExpression, _resolve_symbol
-from .factorization import _series_mul, _series_pow, factorize_mode
+from .factorization import (
+    FACTORS,
+    _series_mul,
+    _series_pow,
+    effective_energy,
+    factorize_mode,
+    newtonian_prefactor,
+    tail_series,
+)
 
 
 def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
@@ -24,7 +32,8 @@ def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
     Parameters
     ----------
     order : int, optional
-        PN order, from 0 to 3. Default is 3.
+        PN order, from 0 to 4. Default is 3. At 4PN, only the local-in-time
+        part is included, for a unit scale s; it contains ``log(u)``.
     p2, np2, u, nu : str or sympy.Symbol, optional
         Symbols for the squared momentum, the squared radial momentum, the
         inverse separation, and the symmetric mass ratio.
@@ -32,11 +41,12 @@ def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
     Returns
     -------
     list[sympy.Expr]
-        Contributions to (H - M) / mu at each PN order, Eqs. (4.27) of
-        gr-qc/0005034 with vanishing static ambiguity parameter.
+        Contributions to (H - M) / mu at each PN order, from
+        gr-qc/0005034 with vanishing static ambiguity parameter, and from
+        arXiv:1401.4548 at 4PN.
     """
-    if order not in range(4):
-        raise ValueError("The ADM Hamiltonian is available for PN orders 0 to 3.")
+    if order not in range(5):
+        raise ValueError("The ADM Hamiltonian is available for PN orders 0 to 4.")
     p2, np2, u, nu = (
         sp.Symbol(s) if isinstance(s, str) else s for s in (p2, np2, u, nu)
     )
@@ -78,7 +88,137 @@ def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
         * u**3
         + (R(1, 8) + (R(109, 12) - R(21, 32) * pi2) * nu) * u**4
     )
-    return [newtonian, first, second, third][: order + 1]
+    # Local part of the 4PN Hamiltonian, by power of u and of nu
+    n2 = np2
+    kinetic = R(7, 256) - R(63, 256) * nu + R(189, 256) * nu**2
+    kinetic += -R(105, 128) * nu**3 + R(63, 256) * nu**4
+    fourth = kinetic * p2**5
+    fourth += u * (
+        R(45, 128) * p2**4
+        - R(45, 16) * p2**4 * nu
+        + (R(423, 64) * p2**4 - R(3, 32) * n2 * p2**3 - R(9, 64) * n2**2 * p2**2)
+        * nu**2
+        + (
+            -R(1013, 256) * p2**4
+            + R(23, 64) * n2 * p2**3
+            + R(69, 128) * n2**2 * p2**2
+            - R(5, 64) * n2**3 * p2
+            + R(35, 256) * n2**4
+        )
+        * nu**3
+        + (
+            -R(35, 128) * p2**4
+            - R(5, 32) * n2 * p2**3
+            - R(9, 64) * n2**2 * p2**2
+            - R(5, 32) * n2**3 * p2
+            - R(35, 128) * n2**4
+        )
+        * nu**4
+    )
+    fourth += u**2 * (
+        R(13, 8) * p2**3
+        + (
+            -R(791, 64) * p2**3
+            + R(49, 16) * n2 * p2**2
+            - R(889, 192) * n2**2 * p2
+            + R(369, 160) * n2**3
+        )
+        * nu
+        + (
+            R(4857, 256) * p2**3
+            - R(545, 64) * n2 * p2**2
+            + R(9475, 768) * n2**2 * p2
+            - R(1151, 128) * n2**3
+        )
+        * nu**2
+        + (
+            R(2335, 256) * p2**3
+            + R(1135, 256) * n2 * p2**2
+            - R(1649, 768) * n2**2 * p2
+            + R(10353, 1280) * n2**3
+        )
+        * nu**3
+    )
+    fourth += u**3 * (
+        R(105, 32) * p2**2
+        + (
+            (R(2749, 8192) * pi2 - R(589189, 19200)) * p2**2
+            + (R(63347, 1600) - R(1059, 1024) * pi2) * n2 * p2
+            + (R(375, 8192) * pi2 - R(23533, 1280)) * n2**2
+        )
+        * nu
+        + (
+            (R(18491, 16384) * pi2 - R(1189789, 28800)) * p2**2
+            + (-R(127, 3) - R(4035, 2048) * pi2) * n2 * p2
+            + (R(57563, 1920) - R(38655, 16384) * pi2) * n2**2
+        )
+        * nu**2
+        + (-R(553, 128) * p2**2 - R(225, 64) * n2 * p2 - R(381, 128) * n2**2) * nu**3
+    )
+    fourth += u**4 * (
+        R(105, 32) * p2
+        + (
+            (R(185761, 19200) - R(21837, 8192) * pi2) * p2
+            + (R(3401779, 57600) - R(28691, 24576) * pi2) * n2
+        )
+        * nu
+        + (
+            (R(672811, 19200) - R(158177, 49152) * pi2) * p2
+            + (R(110099, 49152) * pi2 - R(21827, 3840)) * n2
+        )
+        * nu**2
+    )
+    fourth += u**5 * (
+        -R(1, 16)
+        + (R(6237, 1024) * pi2 - R(169199, 2400)) * nu
+        + (R(7403, 3072) * pi2 - R(1256, 45)) * nu**2
+    )
+    # F(r, p) ln(r / s), with F = 2 / 5 of the Newtonian squared d^3 I_ij / dt^3
+    fourth += -R(16, 15) * nu * u**4 * (12 * p2 - 11 * n2) * sp.log(u)
+    return [newtonian, first, second, third, fourth][: order + 1]
+
+
+def nonlocal_coefficients(nu="nu"):
+    """Contribution of the 4PN nonlocal-in-time Hamiltonian to the potentials.
+
+    It cannot be obtained with a canonical transformation. The values, from
+    arXiv:1502.07245 with a unit scale s, come from matching
+    orbit-averaged Hamiltonians in a small-eccentricity expansion: Q contains
+    further terms, starting at p_r^8.
+
+    Parameters
+    ----------
+    nu : str or sympy.Symbol, optional
+        Symmetric mass ratio.
+
+    Returns
+    -------
+    dict[str, sympy.Expr]
+        Corrections to :attr:`EOB.coefficients`.
+    """
+    nu = sp.Symbol(nu) if isinstance(nu, str) else nu
+    R, log = sp.Rational, sp.log
+    # The paper expands 1 / D rather than D, hence the signs of d4
+    return {
+        "a5": R(128, 5) * (sp.EulerGamma + 2 * log(2)) * nu,
+        "a5_log": R(192, 5) * nu,
+        "d4": -nu
+        * (
+            -R(864, 5)
+            + R(1184, 15) * sp.EulerGamma
+            - R(6496, 15) * log(2)
+            + R(2916, 5) * log(3)
+        ),
+        "d4_log": -R(592, 5) * nu,
+        "q_4_3": nu * (-R(5608, 15) + R(496256, 45) * log(2) - R(33048, 5) * log(3)),
+        "q_6_2": nu
+        * (
+            -R(4108, 15)
+            - R(2358912, 25) * log(2)
+            + R(1399437, 50) * log(3)
+            + R(390625, 18) * log(5)
+        ),
+    }
 
 
 # PN series are lists of coefficients of 1/c^0, 1/c^2, ... Their coefficients
@@ -128,6 +268,10 @@ class EOB:
     The arbitrariness in the map is fixed as usual: D has no term linear in u,
     and Q (which starts at 3PN) depends on the radial momentum only.
 
+    At 4PN, the Hamiltonian has a nonlocal-in-time part due to tails. Only the
+    local one is mapped here; the effect of the other on the potentials is
+    taken from the literature, see :func:`nonlocal_coefficients`.
+
     Parameters
     ----------
     order : int, optional
@@ -136,8 +280,13 @@ class EOB:
         Symmetric mass ratio.
     hamiltonian : list[sympy.Expr] or None, optional
         PN contributions to the ADM Hamiltonian (H - M) / mu, as polynomials
-        in symbols named ``p2``, ``np2`` and ``u``. The default is
-        :func:`adm_hamiltonian`, available through 3PN.
+        in symbols named ``p2``, ``np2`` and ``u``. The highest order can also
+        be linear in ``log(u)``. The default is :func:`adm_hamiltonian`,
+        available through 4PN.
+    include_nonlocal : bool, optional
+        Whether to add the 4PN nonlocal contributions to the default
+        Hamiltonian. Without them, the 4PN coefficients depend on an arbitrary
+        scale, which is set to one. Default is True.
 
     Examples
     --------
@@ -147,11 +296,12 @@ class EOB:
     >>> eob.circular_energy("x")            # PN-expanded binding energy
     """
 
-    def __init__(self, order=2, nu="nu", hamiltonian=None):
+    def __init__(self, order=2, nu="nu", hamiltonian=None, include_nonlocal=True):
         self.nu = sp.Symbol(nu) if isinstance(nu, str) else nu
         if not isinstance(order, int) or order < 0:
             raise ValueError("The PN order must be a non-negative integer.")
         self.order = order
+        self.include_nonlocal = include_nonlocal and hamiltonian is None and order > 3
         if hamiltonian is None:
             hamiltonian = adm_hamiltonian(order, nu=self.nu)
         if len(hamiltonian) <= order:
@@ -182,23 +332,33 @@ class EOB:
         Names are ``a<k>`` and ``d<k>`` for the coefficients of u^k in A and D,
         ``alpha<k>`` for the energy map, ``q_<i>_<j>`` for the coefficients of
         p_r^i u^j in Q, and ``g_<i>_<j>_<k>`` for the coefficients of
-        (P^2)^i (n.P)^j / q^k in the generating function.
+        (P^2)^i (n.P)^j / q^k in the generating function. The suffix ``_log``
+        denotes the coefficient of the same term, times log(u) or log(1 / q).
         """
         known = {"a1": sp.Integer(-2)}
         if self.order >= 1:
             known["d1"] = sp.Integer(0)
         for n in range(1, self.order + 1):
             known.update(self._match(n, known))
+        if self.include_nonlocal:
+            for name, value in nonlocal_coefficients(self.nu).items():
+                known[name] = known[name] + value
         return known
 
     def _match(self, n, known):
         """Solve for the nPN coefficients, given those of lower order."""
-        names = [f"a{n + 1}", f"alpha{n}"] + ([f"d{n}"] if n > 1 else [])
+        logs = [h.has(sp.log) for h in self.hamiltonian_adm[: n + 1]]
+        if any(logs[:-1]):
+            raise ValueError("Logarithms are only supported at the highest PN order.")
+        names = [f"a{n + 1}"] + ([f"d{n}"] if n > 1 else [])
         names += ["q_{}_{}".format(*t) for t in self._q_terms(n)]
         names += ["g_{}_{}_{}".format(*t) for t in self._generating_terms(n)]
+        if logs[-1]:
+            names += [f"{name}_log" for name in names]
+        names.append(f"alpha{n}")
         unknowns = [sp.Dummy(name) for name in names]
 
-        P2, nP, u = (sp.Dummy(s) for s in ("P2", "nP", "u"))
+        P2, nP, u, log_u = (sp.Dummy(s) for s in ("P2", "nP", "u", "log_u"))
         parameters = set().union(*[h.free_symbols for h in self.hamiltonian_adm])
         parameters = sorted(
             {s for s in parameters if s.name not in ("p2", "np2", "u")} | {self.nu},
@@ -209,13 +369,20 @@ class EOB:
             set().union(*[h.atoms(sp.NumberSymbol) for h in self.hamiltonian_adm]),
             key=str,
         )
-        ring = sp.QQ[tuple([P2, nP, u] + unknowns + parameters + constants)]
+        ring = sp.QQ[tuple([P2, nP, u, log_u] + unknowns + parameters + constants)]
         elem = ring.from_sympy
         value = {name: elem(sp.expand(v)) for name, v in known.items()}
         value.update({name: elem(s) for name, s in zip(names, unknowns)})
-        P2, nP, u = elem(P2), elem(nP), elem(u)
+        P2, nP, u, log_u = elem(P2), elem(nP), elem(u), elem(log_u)
         zero, one = ring.zero, ring.one
         size = n + 2  # the matching is done on H_eff^2, at order 1/c^(2 n + 2)
+
+        def coefficient(name):
+            """Coefficient of a term, including its logarithm.
+
+            At the only order where they appear, log(1 / q) = log(1 / R).
+            """
+            return value[name] + value.get(f"{name}_log", zero) * log_u
 
         def pad(series):
             return (list(series) + [zero] * size)[:size]
@@ -226,15 +393,15 @@ class EOB:
         F[0] = one
         for k in range(1, n + 1):
             for i, j, m in self._generating_terms(k):
-                term = value[f"g_{i}_{j}_{m}"] * P2**i * nP**j * u**m
+                name = f"g_{i}_{j}_{m}"
+                monomial = P2**i * nP**j * u**m
+                term = coefficient(name) * monomial
                 F[k] += term
                 P2_F_P2[k] += term * i
                 nP_F_nP[k] += term * j
-                u_F_u[k] += term * m
+                u_F_u[k] += term * m + value.get(f"{name}_log", zero) * monomial
                 if i:
-                    F_P2[k] += (
-                        value[f"g_{i}_{j}_{m}"] * i * P2 ** (i - 1) * nP**j * u**m
-                    )
+                    F_P2[k] += coefficient(name) * i * P2 ** (i - 1) * nP**j * u**m
 
         # p = dG/dq = Gs P + Gq n,  Q = dG/dP = q (Gs n + 2 F_P2 (n.P) P)
         Gs = [a + b for a, b in zip(F, nP_F_nP)]
@@ -263,7 +430,7 @@ class EOB:
             out = pad([one])
             for k in range(1, last + 1):
                 term = _shift(U_powers[k], k)
-                out = [o + value[f"{letter}{k}"] * t for o, t in zip(out, term)]
+                out = [o + coefficient(f"{letter}{k}") * t for o, t in zip(out, term)]
             return out
 
         A = potential("a", n + 1)
@@ -279,7 +446,9 @@ class EOB:
                 for _ in range(i // 2):
                     term = _mul(term, pr2)
                 term = _shift(term, order)
-                bracket = [b + value[f"q_{i}_{j}"] * t for b, t in zip(bracket, term)]
+                bracket = [
+                    b + coefficient(f"q_{i}_{j}") * t for b, t in zip(bracket, term)
+                ]
         effective = _mul(A, [o + b for o, b in zip(pad([one]), _shift(bracket))])
 
         # Real side: (1 + H + alpha_1 H^2 + alpha_2 H^3 + ...)^2
@@ -288,8 +457,11 @@ class EOB:
             symbols = [
                 _resolve_symbol(name, contribution) for name in ("p2", "np2", "u")
             ]
-            for (i, j, m), c in sp.Poly(contribution, *symbols).terms():
-                term = pad([elem(sp.expand(c)) * u**m])
+            log_symbol = sp.Dummy("log_u")
+            contribution = contribution.subs(sp.log(symbols[2]), log_symbol)
+            polynomial = sp.Poly(contribution, *symbols, log_symbol)
+            for (i, j, m, l), c in polynomial.terms():
+                term = pad([elem(sp.expand(c)) * u**m * log_u**l])
                 for factor, times in ((p2, i), (np2, j)):
                     for _ in range(times):
                         term = _mul(term, factor)
@@ -303,7 +475,7 @@ class EOB:
         mismatch = [a - b for a, b in zip(effective, _mul(mapped, mapped))]
         if any(m != zero for m in mismatch[:-1]):
             raise ValueError("The Hamiltonian cannot be mapped at lower PN orders.")
-        generators = [ring.to_sympy(g) for g in (P2, nP, u)]
+        generators = [ring.to_sympy(g) for g in (P2, nP, u, log_u)]
         equations = sp.Poly(ring.to_sympy(mismatch[-1]), *generators).coeffs()
         solution = sp.solve(equations, unknowns, dict=True)
         if len(solution) != 1:
@@ -345,18 +517,26 @@ class EOB:
         bracket = sp.Integer(1)
         for n in range(1, self.order + 1):
             for i, j, k in self._generating_terms(n):
-                bracket += self.coefficients[f"g_{i}_{j}_{k}"] * P2**i * nP**j / q**k
+                coefficient = self._coefficient(f"g_{i}_{j}_{k}", -sp.log(q))
+                bracket += coefficient * P2**i * nP**j / q**k
         return AnalyticExpression(q * nP * bracket)
 
     # ------------------------------------------------------------------
     # Effective one-body dynamics
     # ------------------------------------------------------------------
+    def _coefficient(self, name, log_u):
+        """Coefficient of a term, including the one of its logarithm."""
+        log_part = self.coefficients.get(f"{name}_log", sp.Integer(0))
+        return self.coefficients[name] + log_part * log_u
+
     def _potential(self, letter, last, u):
         """Taylor-expanded metric potential."""
         u = sp.Symbol(u) if isinstance(u, str) else sp.sympify(u)
-        expr = 1 + sum(
-            self.coefficients[f"{letter}{k}"] * u**k for k in range(1, last + 1)
-        )
+        terms = [
+            self._coefficient(f"{letter}{k}", sp.log(u)) * u**k
+            for k in range(1, last + 1)
+        ]
+        expr = 1 + sum(terms)
         return AnalyticExpression(expr)
 
     def A(self, u="u"):
@@ -373,7 +553,7 @@ class EOB:
         expr = sp.Integer(0)
         for n in range(3, self.order + 1):
             for i, j in self._q_terms(n):
-                expr += self.coefficients[f"q_{i}_{j}"] * p_r**i * u**j
+                expr += self._coefficient(f"q_{i}_{j}", sp.log(u)) * p_r**i * u**j
         return AnalyticExpression(expr)
 
     def effective_hamiltonian(self, u="u", p_r="p_r", p_phi="p_phi", A=None, D=None):
@@ -410,13 +590,21 @@ class EOB:
 
     @cached_property
     def _circular(self):
-        """Coefficients, in powers of x, of (E - M) / mu and p_phi sqrt(x)."""
+        """Coefficients, in powers of x, of (E - M) / mu and p_phi sqrt(x).
+
+        The last item is the symbol that stands for log(x) in them.
+        """
         # Series in u. A is known to one order more than what is needed for the
         # angular momentum, and this is just enough for the energy.
         n = self.order
-        a = [sp.Integer(1)] + [self.coefficients[f"a{k}"] for k in range(1, n + 2)]
+        # Logarithms appear at the last order only, where log(u) = log(x)
+        log_x = sp.Dummy("log_x")
+        a = [sp.Integer(1)]
+        a += [self._coefficient(f"a{k}", log_x) for k in range(1, n + 2)]
         # p_phi^2 u = -A' / (2 A + u A')
-        dA = [(k + 1) * a[k + 1] / a[1] for k in range(n + 1)]
+        dA = [k * a[k] for k in range(1, n + 2)]
+        dA[n] += self.coefficients.get(f"a{n + 1}_log", 0)
+        dA = [c / a[1] for c in dA]
         denominator = [(2 + k) * a[k] / 2 for k in range(n + 1)]
         j2u = [sp.expand(c) for c in _series_mul(dA, _series_pow(denominator, -1))]
 
@@ -452,7 +640,7 @@ class EOB:
         j_x = _series_pow(
             _series_mul(compose(j2u, t), _series_pow(t, -1)), sp.Rational(1, 2)
         )
-        return e_x, j_x
+        return e_x, j_x, log_x
 
     def circular_energy(self, x="x"):
         r"""Binding energy along circular orbits, PN expanded.
@@ -468,11 +656,9 @@ class EOB:
             E - M in units of the total mass, as in PNPedia.
         """
         x = sp.Symbol(x) if isinstance(x, str) else x
-        terms = [
-            sp.expand(self.nu * c) * x ** (k + 1)
-            for k, c in enumerate(self._circular[0])
-        ]
-        return AnalyticExpression(sp.Add(*terms))
+        energy, _, log_x = self._circular
+        terms = [sp.expand(self.nu * c) * x ** (k + 1) for k, c in enumerate(energy)]
+        return AnalyticExpression(sp.Add(*terms).subs(log_x, sp.log(x)))
 
     def circular_angular_momentum(self, x="x"):
         r"""Orbital angular momentum along circular orbits, PN expanded.
@@ -488,34 +674,89 @@ class EOB:
             J in units of the total mass squared, as in PNPedia.
         """
         x = sp.Symbol(x) if isinstance(x, str) else x
+        _, momentum, log_x = self._circular
         terms = [
             sp.expand(self.nu * c) * x ** sp.Rational(2 * k - 1, 2)
-            for k, c in enumerate(self._circular[1])
+            for k, c in enumerate(momentum)
         ]
-        return AnalyticExpression(sp.Add(*terms))
+        return AnalyticExpression(sp.Add(*terms).subs(log_x, sp.log(x)))
 
     # ------------------------------------------------------------------
     # Waveform
     # ------------------------------------------------------------------
-    def factorize_mode(self, ell, emm, hlm, order=None, x="x"):
-        """Factorize a circular waveform mode, with the energetics of this model.
+    def source(self, ell, emm, x="x"):
+        r"""Effective source of a waveform mode along circular orbits.
+
+        Parameters
+        ----------
+        ell, emm : int
+            Mode indices.
+        x : str or sympy.Symbol, optional
+            Frequency variable.
+
+        Returns
+        -------
+        AnalyticExpression
+            The effective energy if ``ell + emm`` is even, and the angular
+            momentum normalized to its Newtonian value, :math:`p_\varphi
+            \sqrt{x}`, if it is odd. PN expanded, through the order of the
+            model.
+        """
+        x = sp.Symbol(x) if isinstance(x, str) else x
+        if (ell + emm) % 2:
+            momentum = self.circular_angular_momentum(x).expr
+            return AnalyticExpression(sp.expand(momentum * sp.sqrt(x) / self.nu))
+        energy = effective_energy(self.circular_energy(x).expr, self.nu)
+        return AnalyticExpression(energy).truncate(x, self.order)
+
+    def tail(self, ell, emm, x="x"):
+        """Tail factor along circular orbits, PN expanded.
+
+        See :func:`PyART.analytic.factorization.tail_series`.
+        """
+        x = sp.Symbol(x) if isinstance(x, str) else x
+        return tail_series(ell, emm, self.circular_energy(x), order=self.order, x=x)
+
+    def factorize_mode(
+        self, ell, emm, hlm, order=None, x="x", remove=FACTORS, include_delta=True
+    ):
+        r"""Divide a circular waveform mode by its known factors.
+
+        Nothing is assumed on the resummation of the result, whose amplitude
+        and phase can be obtained with
+        :func:`PyART.analytic.factorization.amplitude_and_phase`.
 
         Parameters
         ----------
         ell, emm : int
             Mode indices.
         hlm : AnalyticExpression or sympy.Expr
-            PN-expanded mode in geometric units, for instance from PNPedia.
+            PN-expanded mode in geometric units, for instance from PNPedia, or
+            a part of it such as its tidal corrections.
         order : int or sympy.Rational, optional
-            PN order relative to the leading order of the mode. By default,
+            PN order relative to the Newtonian order of the mode. By default,
             and at most, that of the model.
         x : str or sympy.Symbol, optional
             Expansion variable of the mode.
+        remove : sequence, optional
+            What to divide by: any of ``"newtonian"``, ``"source"`` and
+            ``"tail"`` (by default, all of them), or explicit expressions, for
+            instance a source that includes the spins.
+        include_delta : bool, optional
+            Whether the Newtonian prefactor of the modes with odd ``emm``
+            contains the mass difference ``delta``. Use False with spins, to
+            avoid dividing by a quantity that vanishes for equal masses.
 
         Returns
         -------
-        FactorizedMode
-            See :func:`PyART.analytic.factorization.factorize_mode`.
+        AnalyticExpression
+            Complex residual, expanded in ``x``.
+
+        Examples
+        --------
+        >>> residual = eob.factorize_mode(2, 2, h22, order=3)
+        >>> f22, delta22 = amplitude_and_phase(residual, order=3)
+        >>> rho22 = (f22 ** sp.Rational(1, 2)).truncate("x", 3)
         """
         order = self.order if order is None else order
         if order > self.order:
@@ -527,13 +768,23 @@ class EOB:
                 "different assumptions. Use `rename` in `get_pn_quantity`."
             )
         x = _resolve_symbol(x, expr)
-        return factorize_mode(
-            ell,
-            emm,
-            expr,
-            energy=self.circular_energy(x),
-            angular_momentum=self.circular_angular_momentum(x),
-            order=order,
-            x=x,
-            nu=self.nu,
-        )
+        known = {
+            "newtonian": lambda: newtonian_prefactor(
+                ell,
+                emm,
+                x,
+                nu=self.nu,
+                delta=_resolve_symbol("delta", expr),
+                include_delta=include_delta,
+            ),
+            "source": lambda: self.source(ell, emm, x),
+            "tail": lambda: self.tail(ell, emm, x),
+        }
+        factors = []
+        for item in [remove] if isinstance(remove, str) else remove:
+            if isinstance(item, str):
+                if item not in known:
+                    raise ValueError(f"Unknown factor '{item}'; use {FACTORS}.")
+                item = known[item]()
+            factors.append(item)
+        return factorize_mode(expr, factors, order=order, x=x)

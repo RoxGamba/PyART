@@ -7,13 +7,17 @@ import pytest
 import sympy as sp
 
 from PyART.analytic import (
+    AnalyticExpression,
     EOB,
     CoordsChange,
     PNPedia,
+    amplitude_and_phase,
     effective_energy,
     factorize_mode,
+    newtonian_prefactor,
     tail_factor,
     tail_factor_squared,
+    tail_series,
 )
 from PyART.analytic.eob import adm_hamiltonian
 
@@ -33,8 +37,18 @@ def eob():
     return EOB(order=3)
 
 
+@pytest.fixture(scope="module")
+def eob_4pn():
+    return EOB(order=4)
+
+
 def is_zero(expr):
-    return sp.simplify(sp.expand(expr)) == 0
+    return sp.simplify(sp.expand(sp.expand_log(expr, force=True))) == 0
+
+
+def get_mode(catalog, ell, emm, **kwargs):
+    name = f"h_{ell}_{emm}_circular_nonspinning_without_waveform"
+    return catalog.get_pn_quantity(name, geometric_units=True, **kwargs)
 
 
 def test_mapping_2pn():
@@ -47,7 +61,7 @@ def test_mapping_2pn():
 
 
 def test_mapping_3pn(eob):
-    """Solution of Damour, Jaranowski and Schaefer, gr-qc/0005034, Sec. IV."""
+    """Solution of Damour, Jaranowski and Schaefer, gr-qc/0005034."""
     expected = {
         "a4": (R(94, 3) - R(41, 32) * sp.pi**2) * nu,
         "d3": 2 * (3 * nu - 26) * nu,
@@ -152,115 +166,261 @@ def test_hamiltonian_newtonian_limit_and_potential_override():
     assert is_zero(schwarzschild.expr**2 - (1 - 2 * u) * (1 + p_phi**2 * u**2))
 
 
-def test_factorized_modes(eob, pnpedia):
-    """Residual amplitudes of Damour, Iyer and Nagar, arXiv:0811.2069."""
-
-    def eulerlog(m):
-        return sp.EulerGamma + sp.log(2) + sp.log(x) / 2 + sp.log(m)
-
-    def test_mass(expr):
-        return expr.subs(nu, 0)
-
-    # Through 2PN with full mass-ratio dependence
-    rho_2pn = {
-        (2, 1): 1
-        + (23 * nu / 84 - R(59, 56)) * x
-        + (617 * nu**2 / 4704 - 10993 * nu / 14112 - R(47009, 56448)) * x**2,
-        (3, 3): 1
-        + (2 * nu / 3 - R(7, 6)) * x
-        + (149 * nu**2 / 330 - 1861 * nu / 990 - R(6719, 3960)) * x**2,
-        (3, 2): 1
-        + (320 * nu**2 - 1115 * nu + 328) / (270 * (3 * nu - 1)) * x
-        + (
-            3085640 * nu**4
-            - 20338960 * nu**3
-            - 4725605 * nu**2
-            + 8050045 * nu
-            - 1444528
-        )
-        / (1603800 * (1 - 3 * nu) ** 2)
-        * x**2,
-        (3, 1): 1
-        + (-2 * nu / 9 - R(13, 18)) * x
-        + (-829 * nu**2 / 1782 - 1685 * nu / 1782 + R(101, 7128)) * x**2,
+def test_mapping_4pn_local():
+    """Local part of Damour, Jaranowski and Schaefer, arXiv:1502.07245."""
+    local = EOB(order=4, include_nonlocal=False).coefficients
+    pi2 = sp.pi**2
+    dbar4 = (R(7243, 45) - R(23761, 1536) * pi2) * nu
+    dbar4 += (R(123, 16) * pi2 - 260) * nu**2
+    expected = {
+        "alpha4": 0,
+        "a5": (-R(4237, 60) + R(2275, 512) * pi2) * nu
+        + (R(41, 32) * pi2 - R(221, 6)) * nu**2,
+        "a5_log": -R(128, 5) * nu,
+        # The paper gives the expansion of 1 / D
+        "d4": (6 * nu) ** 2 - dbar4,
+        "d4_log": R(1184, 15) * nu,
+        "q_4_3": 20 * nu - 83 * nu**2 + 10 * nu**3,
+        "q_4_3_log": 0,
+        "q_6_2": -R(9, 5) * nu - R(27, 5) * nu**2 + 6 * nu**3,
+        "q_6_2_log": 0,
     }
-    # 3PN coefficients in the test-mass limit
-    rho_3pn = {
-        (2, 1): R(7613184941, 2607897600) - R(107, 105) * eulerlog(1),
-        (3, 3): R(3203101567, 227026800) - R(26, 7) * eulerlog(3),
-        (3, 1): R(11706720301, 6129723600) - R(26, 63) * eulerlog(1),
-    }
-    for (ell, emm), expected in rho_2pn.items():
-        hlm = pnpedia.get_pn_quantity(
-            f"h_{ell}_{emm}_circular_nonspinning_without_waveform",
-            geometric_units=True,
-        )
-        order = 3 if (ell, emm) in rho_3pn else 2
-        rho = eob.factorize_mode(ell, emm, hlm, order=order).rho
-        assert is_zero(rho.truncate("x", 2).expr - expected), (ell, emm)
-        if order == 3:
-            third = rho.expr - rho.truncate("x", 2).expr
-            difference = test_mass(third / x**3) - rho_3pn[ell, emm]
-            assert is_zero(sp.expand_log(difference, force=True)), (ell, emm)
+    for name, value in expected.items():
+        assert is_zero(local[name] - value), name
 
-    # The (2, 2) mode, at 3PN with full mass-ratio dependence
-    hlm = pnpedia.get_pn_quantity(
-        "h_2_2_circular_nonspinning_without_waveform", geometric_units=True
-    )
-    mode = eob.factorize_mode(2, 2, hlm)
-    f22 = (
-        1
-        + (55 * nu - 86) / 42 * x
-        + (2047 * nu**2 - 6745 * nu - 4288) / 1512 * x**2
-        + (
-            R(114635, 99792) * nu**3
+
+def test_4pn_potential_and_circular_invariants(eob_4pn, pnpedia):
+    """Tails included, the 4PN dynamics agrees with the literature."""
+    a5 = (
+        R(2275, 512) * sp.pi**2
+        - R(4237, 60)
+        + R(128, 5) * sp.EulerGamma
+        + R(256, 5) * sp.log(2)
+    ) * nu + (R(41, 32) * sp.pi**2 - R(221, 6)) * nu**2
+    a5 += R(64, 5) * nu * sp.log(u)
+    difference = eob_4pn.A("u").expr - EOB(order=3).A("u").expr
+    assert is_zero(difference - a5 * u**5)
+
+    names = {
+        "energy_circular_nonspinning_conservative": eob_4pn.circular_energy(),
+        "angular_momentum_circular_nonspinning_conservative": (
+            eob_4pn.circular_angular_momentum()
+        ),
+    }
+    for name, series in names.items():
+        expected = pnpedia.get_pn_quantity(name, geometric_units=True)
+        assert is_zero(series.expr - expected.expr), name
+
+
+def test_logarithms_only_at_highest_order():
+    contributions = adm_hamiltonian(4) + [sp.Integer(0)]
+    with pytest.raises(ValueError, match="highest PN order"):
+        EOB(order=5, hamiltonian=contributions).coefficients
+
+
+def test_newtonian_prefactors(pnpedia):
+    for ell in range(2, 7):
+        for emm in range(1, ell + 1):
+            leading = get_mode(pnpedia, ell, emm, order=0).expr
+            ratio = leading / newtonian_prefactor(ell, emm).expr
+            assert is_zero(ratio - 1), (ell, emm)
+    delta = sp.Symbol("delta")
+    for ell, emm in ((2, 1), (3, 3), (4, 3)):
+        full = newtonian_prefactor(ell, emm).expr
+        bare = newtonian_prefactor(ell, emm, include_delta=False).expr
+        assert is_zero(full - delta * bare)
+
+
+def test_factorized_modes(eob_4pn, pnpedia):
+    """Henry, Blanchet and Faye, arXiv:2210.15602.
+
+    For the (2, 1) mode, this corrects the phase of arXiv:0811.2069.
+    """
+
+    def log_term(m):
+        return sp.EulerGamma + sp.log(2 * m) + sp.log(x) / 2
+
+    pi2, d32 = sp.pi**2, 1 - 3 * nu
+    f = {
+        (2, 2): (
+            -R(43, 21) + R(55, 42) * nu,
+            -R(536, 189) - R(6745, 1512) * nu + R(2047, 1512) * nu**2,
+            R(21428357, 727650)
+            - R(856, 105) * log_term(2)
+            + (-R(34625, 3696) + R(41, 96) * pi2) * nu
             - R(227875, 33264) * nu**2
-            + R(41, 96) * sp.pi**2 * nu
-            - R(34625, 3696) * nu
-            - R(856, 105) * eulerlog(2)
-            + R(21428357, 727650)
+            + R(114635, 99792) * nu**3,
+        ),
+        (2, 1): (
+            -R(59, 28) + R(23, 42) * nu,
+            -R(5, 9) - R(269, 126) * nu + R(85, 252) * nu**2,
+            R(88404893, 11642400)
+            - R(214, 105) * log_term(1)
+            + (R(86699, 66528) - R(41, 384) * pi2) * nu
+            - R(37241, 66528) * nu**2
+            + R(9365, 49896) * nu**3,
+        ),
+        (3, 3): (
+            -R(7, 2) + 2 * nu,
+            -R(443, 440) - R(3401, 330) * nu + R(887, 330) * nu**2,
+            R(147471561, 2802800)
+            - R(78, 7) * log_term(3)
+            + (-R(17161, 2860) + R(41, 64) * pi2) * nu
+            - R(27409, 1560) * nu**2
+            + R(8237, 2860) * nu**3,
+        ),
+        (3, 2): (
+            (-R(164, 45) + R(223, 18) * nu - R(32, 9) * nu**2) / d32,
+            (
+                R(854, 495)
+                - R(23443, 2376) * nu
+                + R(31721, 1485) * nu**2
+                - R(4943, 1485) * nu**3
+            )
+            / d32,
+        ),
+    }
+    # Coefficients of omega E, v^5, (omega E)^2 and v^7
+    phases = {
+        (2, 2): (
+            R(7, 3),
+            -24 * nu,
+            R(428, 105) * sp.pi,
+            nu * (R(30995, 1134) + R(3662, 135) * nu),
+        ),
+        (2, 1): (R(2, 3), -R(25, 2) * nu, R(107, 105) * sp.pi),
+        (3, 3): (R(13, 10), -R(80897, 2430) * nu, R(39, 7) * sp.pi),
+        (3, 2): (
+            (R(2, 3) + R(11, 5) * nu) / d32,
+            nu
+            * (-R(87893, 5400) + R(66871, 600) * nu - R(28691, 150) * nu**2)
+            / d32**2,
+        ),
+    }
+    # omega E through relative 2PN order
+    omega_e = 1 + eob_4pn.circular_energy(x).truncate(x, 2).expr
+    for (ell, emm), amplitude in f.items():
+        order = {(2, 2): R(7, 2), (3, 2): R(5, 2)}.get((ell, emm), 3)
+        residual = eob_4pn.factorize_mode(
+            ell, emm, get_mode(pnpedia, ell, emm), order=order
         )
-        * x**3
-    )
-    assert is_zero(sp.expand_log(mode.f.expr - f22, force=True))
-    assert is_zero(mode.newtonian.expr - 8 * sp.sqrt(sp.pi / 5) * nu * x)
-    # The tail is the origin of the half-integer orders
-    assert mode.amplitude.expr.coeff(x ** R(3, 2)) == 2 * sp.pi
+        got_f, got_phase = amplitude_and_phase(residual, order=order)
+        expected = 1 + sum(c * x ** (k + 1) for k, c in enumerate(amplitude))
+        assert is_zero(got_f.expr - expected), (ell, emm)
 
-    # The same, with the energy taken from PNPedia
-    energy = pnpedia.get_pn_quantity(
-        "energy_circular_nonspinning_binding", geometric_units=True
+        linear, *others = phases[ell, emm]
+        expected = linear * sp.expand(x ** R(3, 2) * omega_e)
+        for c, power in zip(others, (R(5, 2), 3, R(7, 2))):
+            expected += c * x**power
+        expected = sum(
+            t
+            for t in sp.Add.make_args(sp.expand(expected))
+            if t.as_coeff_exponent(x)[1] <= order
+        )
+        assert is_zero(got_phase.expr - expected), (ell, emm)
+
+
+def test_rho22_from_residual(eob, pnpedia):
+    residual = eob.factorize_mode(2, 2, get_mode(pnpedia, 2, 2), order=2)
+    f22, _ = amplitude_and_phase(residual, order=2)
+    rho22 = AnalyticExpression(f22.expr ** R(1, 2)).truncate("x", 2)
+    expected = 1 + (R(55, 84) * nu - R(43, 42)) * x
+    expected += (R(19583, 42336) * nu**2 - R(33025, 21168) * nu) * x**2
+    expected -= R(20555, 10584) * x**2
+    assert is_zero(rho22.expr - expected)
+
+
+def test_choice_of_factors(eob, pnpedia):
+    h22 = get_mode(pnpedia, 2, 2)
+    newtonian = eob.factorize_mode(2, 2, h22, order=2, remove="newtonian")
+    # The mode itself, normalized; the tail is still there
+    assert newtonian.expr.coeff(x ** R(3, 2)) == 2 * sp.pi
+
+    explicit = eob.factorize_mode(
+        2, 2, h22, order=2, remove=["newtonian", "tail", eob.source(2, 2)]
     )
-    assert is_zero(factorize_mode(2, 2, hlm, energy).rho.expr - mode.rho.expr)
+    default = eob.factorize_mode(2, 2, h22, order=2)
+    assert is_zero(explicit.expr - default.expr)
+
+    # Putting the factors back gives the original mode
+    product = default.expr * newtonian_prefactor(2, 2).expr
+    product *= eob.source(2, 2).expr * eob.tail(2, 2).expr
+    rebuilt = AnalyticExpression(sp.expand(product)).truncate("x", 3)
+    assert is_zero(rebuilt.expr - h22.truncate("x", 3).expr)
+
+    with pytest.raises(ValueError, match="Unknown factor"):
+        eob.factorize_mode(2, 2, h22, remove=["sauce"])
+
+
+def test_spinning_odd_m_mode(eob, pnpedia):
+    """Without delta in the prefactor, nothing is singular for equal masses."""
+    h21 = pnpedia.get_pn_quantity(
+        "core-post-newtonian-quantities_circular-orbits_spinning_nonprecessing_"
+        "without-tidal-effects_waveform_h_2_1",
+        geometric_units=True,
+    )
+    delta, sigma = sp.symbols("delta sigma")
+    residual = eob.factorize_mode(2, 1, h21, order=1, include_delta=False)
+    assert is_zero(residual.expr.coeff(x, 0) - delta)
+    # Leading spin term, -3/2 (X_1 chi_1 - X_2 chi_2) v
+    assert is_zero(residual.expr.coeff(sp.sqrt(x)) - R(3, 2) * sigma)
+    assert is_zero(residual.expr.coeff(x) - delta * (R(23, 42) * nu - R(59, 28)))
+
+
+def test_tidal_part_of_a_mode(eob, pnpedia):
+    """The factors can be removed from the corrections to a mode alone."""
+    name = "nonspinning_tidal_waveform_h_tidal_2_2"
+    tidal = pnpedia.get_pn_quantity(name, geometric_units=True)
+    residual = EOB(order=3).factorize_mode(2, 2, tidal / x**5, order=R(3, 2))
+    leading = tidal.expr.expand().coeff(x, 6) / newtonian_prefactor(2, 2).expr * x
+    assert is_zero(residual.expr.coeff(x, 0) - leading)
+    # The tail correction is proportional to the leading term, and removed
+    assert is_zero(
+        sp.re(
+            residual.expr.coeff(x ** R(3, 2))
+            .subs(nu, R(1, 4))
+            .subs({s: 1 for s in residual.expr.free_symbols - {x, nu}})
+        )
+    )
 
 
 def test_factorize_mode_with_renamed_symbols(pnpedia):
     eta, y = sp.Symbol("eta", positive=True), sp.Symbol("x", positive=True)
-    name = "h_2_2_circular_nonspinning_without_waveform"
-    hlm = pnpedia.get_pn_quantity(
-        name, geometric_units=True, rename={"nu": eta, "x": y}
-    )
-    rho = EOB(order=1, nu=eta).factorize_mode(2, 2, hlm).rho
-    assert is_zero(rho.expr - 1 - (55 * eta - 86) / 84 * y)
+    hlm = get_mode(pnpedia, 2, 2, rename={"nu": eta, "x": y})
+    residual = EOB(order=1, nu=eta).factorize_mode(2, 2, hlm)
+    assert is_zero(residual.expr - 1 - (55 * eta - 86) / 42 * y)
 
     with pytest.raises(ValueError, match="different assumptions"):
         EOB(order=1, nu=sp.Symbol("nu", positive=True)).factorize_mode(
-            2, 2, pnpedia.get_pn_quantity(name, geometric_units=True)
+            2, 2, get_mode(pnpedia, 2, 2)
         )
 
 
-def test_factorize_mode_validation(eob):
-    energy = eob.circular_energy()
-    with pytest.raises(ValueError, match="known only through relative 1PN"):
-        factorize_mode(2, 2, nu * x * (1 + x), energy, order=2)
-    with pytest.raises(ValueError, match="energy is known only"):
-        factorize_mode(2, 2, nu * x * (1 + x**5), energy, order=5)
-    with pytest.raises(ValueError, match="angular momentum"):
-        factorize_mode(2, 1, nu * x * (1 + x), energy, order=1)
+def test_factorization_validation(eob):
+    with pytest.warns(UserWarning, match="beyond relative 1PN order"):
+        factorize_mode(nu * x * (1 + x), [nu * x], order=2)
+    with pytest.raises(ValueError, match="higher order than the mode"):
+        factorize_mode(nu * x * (1 + x), [nu * x**2], order=1)
+    with pytest.raises(ValueError, match="multiple of 1/2"):
+        factorize_mode(nu * x * (1 + x), [nu * x], order=R(1, 3))
     with pytest.raises(ValueError, match="0 < emm <= ell"):
-        factorize_mode(2, 0, nu * x * (1 + x), energy, order=1)
+        newtonian_prefactor(2, 0)
     with pytest.raises(ValueError, match="only known through 3PN"):
         eob.factorize_mode(2, 2, nu * x, order=4)
+    with pytest.raises(ValueError, match="real and nonzero"):
+        amplitude_and_phase(sp.I * (1 + x), order=1)
+
+
+def test_tail_series_agrees_with_exact_tail():
+    """Up to the logarithms that PN modes absorb in the phase."""
+    ell, emm, value = 3, 2, 1e-4
+    omega = value**1.5
+    exact = complex(tail_factor(ell, emm, omega, r0=1).evalf(30))
+    omega0 = sp.exp(R(11, 12) - sp.EulerGamma) / 4
+    shift = -2 * emm * omega * sp.log(omega / omega0)
+    exact *= complex(sp.exp(sp.I * shift).evalf(30))
+    series = complex(tail_series(ell, emm, order=6).expr.subs(x, value).evalf(30))
+    assert series == pytest.approx(exact, rel=1e-14)
 
 
 @pytest.mark.parametrize("ell, emm", [(2, 2), (3, 2), (4, 4)])
