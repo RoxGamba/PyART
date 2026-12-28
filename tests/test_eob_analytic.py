@@ -12,11 +12,11 @@ from PyART.analytic import (
     LEOB,
     CoordsChange,
     PNPedia,
+    adm_hamiltonian,
 )
 from PyART.analytic.eob import (
     FACTORS,
     _divide_mode,
-    adm_hamiltonian,
     nonlocal_coefficients,
     effective_energy,
     newtonian_prefactor,

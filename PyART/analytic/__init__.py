@@ -1,6 +1,7 @@
 from .expr import AnalyticExpression, TruncatedSeries
 from .analytic_catalog import AnalyticCatalog
-from .eob import EOB, LEOB, adm_hamiltonian, nonlocal_coefficients
+from .adm import adm_hamiltonian
+from .eob import EOB, LEOB, nonlocal_coefficients
 from .bhpt_pnsf import BHPTEntry, BHPTPN
 from .mathematica_parser import MathematicaParser, ParsedMathematicaSource
 from .pnpedia import PNPedia, PNPediaEntry
