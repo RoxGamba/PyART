@@ -466,6 +466,15 @@ def test_factorization_validation(eob):
         EOB(order=1).amplitude_and_phase(sp.I * (1 + x), order=1)
 
 
+def test_exact_functions_as_factors():
+    x, nu = sp.symbols("x nu")
+    mode = nu * x * (1 + 2 * x + 3 * x**2)
+    exact = [nu * x / (1 - x), sp.sqrt(1 - 3 * x)]
+    expanded = [nu * (x + x**2 + x**3), 1 - 3 * x / 2 - 9 * x**2 / 8]
+    residuals = [_divide_mode(mode, factors, order=2) for factors in (exact, expanded)]
+    assert sp.expand(residuals[0].expr - residuals[1].expr) == 0
+
+
 def test_tail_series_agrees_with_exact_tail():
     """Up to the logarithms that PN modes absorb in the phase."""
     ell, emm, value = 3, 2, 1e-4

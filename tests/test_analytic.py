@@ -319,6 +319,41 @@ def test_truncated_series():
         f.coefficient(4)
 
 
+def test_truncated_series_with_hidden_zeros():
+    x, nu = sp.symbols("x nu")
+    i, root = sp.I, sp.sqrt(2)
+
+    def series(expr):
+        return AnalyticExpression(expr).to_series("x", 4)
+
+    # The leading coefficients vanish because I**2 = -1, sqrt(2)**2 = 2, etc.
+    cases = [
+        (series(1 + i * x) * series(1 - i * x) - 1 - x**2 + x**3, x**3),
+        (series(root + x) ** 2 - 2, 2 * root * x + x**2),
+        (series(nu + x) * (1 / nu) - 1, x / nu),
+        (series(1 - 3 * nu + x) * (1 / (1 - 3 * nu)) - 1, x / (1 - 3 * nu)),
+    ]
+    for value, expected in cases:
+        assert value.leading_power == min(sp.Poly(expected, x).monoms())[0]
+        product = (1 / value) * expected
+        assert sp.simplify(product.expr - 1) == 0
+        assert not value.log().expr.has(sp.zoo, sp.nan)
+
+
+def test_analytic_expression_and_series_operands():
+    x = sp.Symbol("x")
+    expr = AnalyticExpression(1 + x)
+    series = AnalyticExpression(1 + 2 * x).to_series("x", 2)
+    for mixed, expected in (
+        (expr + series, series + expr),
+        (expr - series, -(series - expr)),
+        (expr * series, series * expr),
+        (expr / series, series**-1 * expr),
+    ):
+        assert type(mixed) is type(series) and mixed.order == 2
+        assert sp.expand(mixed.expr - expected.expr) == 0
+
+
 def test_truncate_pm():
     u, j, p, g = sp.symbols("u j p gamma")
     kinetic = j**2 * u**2
@@ -332,6 +367,10 @@ def test_truncate_pm():
     assert sp.expand(metric.truncate_pm(1).expr - expected) == 0
     # Scattering angles are series in 1 / j
     assert AnalyticExpression(1 / j + 2 / j**2).truncate_pm(1).expr == 1 / j
+    # All the usual names of the angular momentum
+    for name in ("j", "p_phi", "p_varphi"):
+        expr = AnalyticExpression(u + u**2 + sp.Symbol(name) ** 2 * u**3)
+        assert sp.expand(expr.truncate_pm(1).expr - (expr.expr - u**2)) == 0
     # General weights, here for a PN counting
     hamiltonian = AnalyticExpression(sp.sqrt(1 + p**2) * (1 - u))
     pn = hamiltonian.truncate_weighted({"u": 1, "p": sp.Rational(1, 2)}, 2)

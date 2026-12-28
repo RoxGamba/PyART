@@ -414,13 +414,30 @@ def newtonian_prefactor(ell, emm, x="x", nu="nu", delta="delta", include_delta=T
 
 
 def _check_mode(ell, emm):
-    """Raise if the mode indices are not supported."""
+    """Raise if the mode indices are not supported.
+
+    Parameters
+    ----------
+    ell, emm : int
+        Mode indices.
+    """
     if ell < 2 or not 0 < emm <= ell:
         raise ValueError("Modes must have ell >= 2 and 0 < emm <= ell.")
 
 
 def _check_order(order):
-    """Raise if a PN order is not a non-negative multiple of 1/2."""
+    """Raise if a PN order is not a non-negative multiple of 1/2.
+
+    Parameters
+    ----------
+    order : object
+        PN order.
+
+    Returns
+    -------
+    sympy.Rational
+        The order, as a SymPy number.
+    """
     order = sp.sympify(order)
     if not (2 * order).is_Integer or order < 0:
         raise ValueError("The PN order must be a non-negative multiple of 1/2.")
@@ -477,6 +494,32 @@ def tail_series(ell, emm, energy=0, order=3, x="x"):
     return exponent.truncate(order).exp().to_expression()
 
 
+def _factor_series(factor, x, order):
+    """Expand a factor of a mode, through an order relative to its leading one.
+
+    Parameters
+    ----------
+    factor : AnalyticExpression or sympy.Expr
+        Series in ``x``, or exact function to be expanded.
+    x : sympy.Symbol
+        Expansion variable.
+    order : sympy.Rational
+        PN order relative to the leading term of the factor.
+
+    Returns
+    -------
+    TruncatedSeries
+        Expanded factor.
+    """
+    factor = AnalyticExpression(getattr(factor, "expr", factor))
+    try:
+        series = factor.to_series(x)
+    except ValueError:  # not a sum of powers of x
+        leading = factor.expr.as_leading_term(x).as_coeff_exponent(x)[1]
+        series = factor.truncate(x, leading + order).to_series(x)
+    return series.truncate((series.leading_power or 0) + order)
+
+
 def _divide_mode(hlm, factors, order=3, x="x"):
     r"""Divide a PN-expanded waveform mode by a set of factors.
 
@@ -508,9 +551,7 @@ def _divide_mode(hlm, factors, order=3, x="x"):
     known = hlm.expand().to_series(x)
     product = AnalyticExpression(1).to_series(x)
     for factor in factors:
-        factor = AnalyticExpression(getattr(factor, "expr", factor)).to_series(x)
-        relative = factor.truncate((factor.leading_power or 0) + order)
-        product = product * relative
+        product = product * _factor_series(factor, x, order)
     start = product.leading_power
 
     if known.leading_power is not None and known.leading_power < start:
@@ -548,6 +589,18 @@ def _radial_integral(b, c, k):
     result of this function times :math:`p_\infty^{b + 2 c - 2 k} / j^b`. The
     integrals are defined by analytic continuation, i.e. with Hadamard's finite
     part (Damour and Schaefer 1988).
+
+    Parameters
+    ----------
+    b, c : int
+        Powers of u and L.
+    k : int
+        Order of the expansion in W.
+
+    Returns
+    -------
+    sympy.Expr
+        Value of the integral, including the binomial coefficient.
     """
     half = sp.Rational(1, 2)
     if b == 1:
@@ -606,7 +659,23 @@ def _angle_coefficients(p_r2, L, gamma, order):
 
 
 def _read_angle(chi, gamma, j, order):
-    """Return the PM coefficients of an angle, checking that there are enough."""
+    """Return the PM coefficients of an angle, checking that there are enough.
+
+    Parameters
+    ----------
+    chi : AnalyticExpression or sympy.Expr
+        Scattering angle, as a series in ``1/j``.
+    gamma, j : str or sympy.Symbol
+        Effective energy and angular momentum.
+    order : int
+        PM order that is needed.
+
+    Returns
+    -------
+    tuple[list[sympy.Expr], sympy.Symbol]
+        Coefficients of ``1/j``, ``1/j^2``, etc., and the symbol of the
+        effective energy.
+    """
     chi = AnalyticExpression(getattr(chi, "expr", chi))
     gamma, j = _resolve_symbol(gamma, chi.expr), _resolve_symbol(j, chi.expr)
     known = {-power: c for power, c in chi.series_coefficients(j).items()}
@@ -640,6 +709,15 @@ class LEOB:
     """
 
     def __init__(self, potential, u="u", gamma="gamma"):
+        """Store the potential, and find its variables.
+
+        Parameters
+        ----------
+        potential : AnalyticExpression or sympy.Expr
+            The potential, through the PM order of interest.
+        u, gamma : str or sympy.Symbol, optional
+            Inverse separation and effective energy.
+        """
         self.A = AnalyticExpression(getattr(potential, "expr", potential))
         self.u = _resolve_symbol(u, self.A.expr)
         self.gamma = _resolve_symbol(gamma, self.A.expr)
@@ -678,6 +756,18 @@ class LEOB:
         return cls(potential, u, gamma)
 
     def _angle(self, order):
+        """Compute the PM coefficients of the scattering angle.
+
+        Parameters
+        ----------
+        order : int
+            PM order.
+
+        Returns
+        -------
+        list[sympy.Expr]
+            Coefficients of ``1/j``, ``1/j^2``, etc.
+        """
         L = sp.Dummy("L")
         A = self.A.truncate(self.u, order).to_series(self.u, order)
         p_r2 = self.gamma**2 / A**2 - (1 + L) / A
@@ -759,6 +849,11 @@ class EOB:
         include_nonlocal=True,
         nonlocal_power=6,
     ):
+        """Store the options and the ADM Hamiltonian.
+
+        The matching is only done when the coefficients are first needed. See
+        the class for the description of the parameters.
+        """
         self.nu = sp.Symbol(nu) if isinstance(nu, str) else nu
         if not isinstance(order, int) or order < 0:
             raise ValueError("The PN order must be a non-negative integer.")
@@ -859,7 +954,22 @@ class EOB:
         return model
 
     def _mass_shell(self, order, L, gamma):
-        """Squared radial momentum as a series in u, with L = p_phi^2 u^2."""
+        """Squared radial momentum as a series in u, with L = p_phi^2 u^2.
+
+        Parameters
+        ----------
+        order : int
+            PM order, i.e. highest power of u.
+        L : sympy.Symbol
+            Symbol for p_phi^2 u^2.
+        gamma : sympy.Symbol
+            Effective energy.
+
+        Returns
+        -------
+        TruncatedSeries
+            Squared radial momentum.
+        """
         u, p_r = sp.Dummy("u", positive=True), sp.Dummy("p_r")
         A = self.A(u).truncate(u, order).to_series(u, order)
         D = self.D(u).truncate(u, order).to_series(u, order)
@@ -903,7 +1013,18 @@ class EOB:
 
     @staticmethod
     def _generating_terms(n):
-        """Exponents (of P^2, n.P, u) of the nPN terms of G / (q.P)."""
+        """Exponents (of P^2, n.P, u) of the nPN terms of G / (q.P).
+
+        Parameters
+        ----------
+        n : int
+            PN order.
+
+        Returns
+        -------
+        list[tuple[int, int, int]]
+            Exponents of each term.
+        """
         # Without any 1/q, only the isotropic term is allowed
         terms = [(n, 0, 0)]
         for k in range(1, n + 1):
@@ -912,7 +1033,18 @@ class EOB:
 
     @staticmethod
     def _q_terms(n):
-        """Exponents (of p_r, u) of the nPN terms of Q."""
+        """Exponents (of p_r, u) of the nPN terms of Q.
+
+        Parameters
+        ----------
+        n : int
+            PN order.
+
+        Returns
+        -------
+        list[tuple[int, int]]
+            Exponents of each term. Empty below 3PN.
+        """
         return [(2 * k, n + 1 - k) for k in range(2, n)]
 
     @cached_property
@@ -924,6 +1056,12 @@ class EOB:
         p_r^i u^j in Q, and ``g_<i>_<j>_<k>`` for the coefficients of
         (P^2)^i (n.P)^j / q^k in the generating function. The suffix ``_log``
         denotes the coefficient of the same term, times log(u) or log(1 / q).
+
+        Returns
+        -------
+        dict[str, sympy.Expr]
+            Coefficients of the potentials, the energy map and the generating
+            function.
         """
         known = {"a1": sp.Integer(-2)}
         if self.order >= 1:
@@ -937,7 +1075,20 @@ class EOB:
         return known
 
     def _match(self, n, known):
-        """Solve for the nPN coefficients, given those of lower order."""
+        """Solve for the nPN coefficients, given those of lower order.
+
+        Parameters
+        ----------
+        n : int
+            PN order.
+        known : dict[str, sympy.Expr]
+            Coefficients of lower order.
+
+        Returns
+        -------
+        dict[str, sympy.Expr]
+            Coefficients at nPN order.
+        """
         logs = [h.has(sp.log) for h in self.hamiltonian_adm[: n + 1]]
         if any(logs[:-1]):
             raise ValueError("Logarithms are only supported at the highest PN order.")
@@ -1041,6 +1192,11 @@ class EOB:
         They are defined by H_eff = 1 + H (1 + alpha1 H + alpha2 H^2 + ...),
         with H = (H_real - M) / mu. The first one is nu / 2 and the others
         vanish, i.e. H_real = M sqrt(1 + 2 nu (H_eff - 1)).
+
+        Returns
+        -------
+        list[sympy.Expr]
+            One coefficient per PN order.
         """
         return [self.coefficients[f"alpha{k}"] for k in range(1, self.order + 1)]
 
@@ -1075,12 +1231,40 @@ class EOB:
     # Effective one-body dynamics
     # ------------------------------------------------------------------
     def _coefficient(self, name, log_u):
-        """Coefficient of a term, including the one of its logarithm."""
+        """Coefficient of a term, including the one of its logarithm.
+
+        Parameters
+        ----------
+        name : str
+            Name of the coefficient, as in :attr:`coefficients`.
+        log_u : sympy.Expr
+            Logarithm that multiplies the ``_log`` coefficient.
+
+        Returns
+        -------
+        sympy.Expr
+            Total coefficient.
+        """
         log_part = self.coefficients.get(f"{name}_log", sp.Integer(0))
         return self.coefficients[name] + log_part * log_u
 
     def _potential(self, letter, last, u):
-        """Taylor-expanded metric potential."""
+        """Taylor-expanded metric potential.
+
+        Parameters
+        ----------
+        letter : str
+            ``"a"`` or ``"d"``.
+        last : int
+            Highest power of u.
+        u : str or sympy.Expr
+            Inverse separation.
+
+        Returns
+        -------
+        AnalyticExpression
+            Potential.
+        """
         u = sp.Symbol(u) if isinstance(u, str) else sp.sympify(u)
         terms = [
             self._coefficient(f"{letter}{k}", sp.log(u)) * u**k
@@ -1090,15 +1274,48 @@ class EOB:
         return AnalyticExpression(expr)
 
     def A(self, u="u"):
-        """Potential A(u), Taylor expanded."""
+        """Potential A(u), Taylor expanded.
+
+        Parameters
+        ----------
+        u : str or sympy.Symbol, optional
+            Inverse separation.
+
+        Returns
+        -------
+        AnalyticExpression
+            Potential, through u^(n + 1) at nPN order.
+        """
         return self._potential("a", self.order + 1, u)
 
     def D(self, u="u"):
-        """Potential D(u) = A(u) B(u), Taylor expanded."""
+        """Potential D(u) = A(u) B(u), Taylor expanded.
+
+        Parameters
+        ----------
+        u : str or sympy.Symbol, optional
+            Inverse separation.
+
+        Returns
+        -------
+        AnalyticExpression
+            Potential, through u^n at nPN order.
+        """
         return self._potential("d", self.order, u)
 
     def Q(self, u="u", p_r="p_r"):
-        """Non-geodesic term Q(u, p_r), which vanishes below 3PN."""
+        """Non-geodesic term Q(u, p_r), which vanishes below 3PN.
+
+        Parameters
+        ----------
+        u, p_r : str or sympy.Symbol, optional
+            Inverse separation and radial momentum.
+
+        Returns
+        -------
+        AnalyticExpression
+            Non-geodesic term.
+        """
         u, p_r = (sp.Symbol(s) if isinstance(s, str) else s for s in (u, p_r))
         expr = sp.Integer(0)
         terms = [t for n in range(3, self.order + 1) for t in self._q_terms(n)]
@@ -1135,14 +1352,31 @@ class EOB:
     def hamiltonian(self, u="u", p_r="p_r", p_phi="p_phi", A=None, D=None):
         """EOB Hamiltonian per unit reduced mass, H_EOB / mu.
 
-        Takes the same parameters as :meth:`effective_hamiltonian`.
+        Parameters
+        ----------
+        u, p_r, p_phi : str or sympy.Symbol, optional
+            Inverse separation and momenta.
+        A, D : object, optional
+            Potentials to use in place of the Taylor-expanded ones, see
+            :meth:`effective_hamiltonian`.
+
+        Returns
+        -------
+        AnalyticExpression
+            Unexpanded Hamiltonian, including the rest mass.
         """
         h_eff = self.effective_hamiltonian(u, p_r, p_phi, A=A, D=D).expr
         return AnalyticExpression(sp.sqrt(1 + 2 * self.nu * (h_eff - 1)) / self.nu)
 
     @cached_property
     def _circular(self):
-        """Series in x of (E - M) / mu and p_phi sqrt(x), and the symbol x."""
+        """Series in x of (E - M) / mu and p_phi sqrt(x), and the symbol x.
+
+        Returns
+        -------
+        tuple[AnalyticExpression, AnalyticExpression, sympy.Symbol]
+            Energy, angular momentum, and their variable.
+        """
         n, half = self.order, sp.Rational(1, 2)
         u, x = sp.Symbol("u", positive=True), sp.Symbol("x", positive=True)
 
@@ -1222,6 +1456,21 @@ class EOB:
         """Newtonian prefactor of a waveform mode along circular orbits.
 
         See :func:`PyART.analytic.eob.newtonian_prefactor`.
+
+        Parameters
+        ----------
+        ell, emm : int
+            Mode indices.
+        x, delta : str or sympy.Symbol, optional
+            Frequency variable and mass difference.
+        include_delta : bool, optional
+            Whether the modes with odd ``emm`` contain ``delta``. Default is
+            True.
+
+        Returns
+        -------
+        AnalyticExpression
+            Newtonian prefactor.
         """
         return newtonian_prefactor(
             ell, emm, x, nu=self.nu, delta=delta, include_delta=include_delta
@@ -1256,6 +1505,18 @@ class EOB:
         """Tail factor along circular orbits, PN expanded.
 
         See :func:`PyART.analytic.eob.tail_series`.
+
+        Parameters
+        ----------
+        ell, emm : int
+            Mode indices.
+        x : str or sympy.Symbol, optional
+            Frequency variable.
+
+        Returns
+        -------
+        AnalyticExpression
+            Complex series in ``x``, through the order of the model.
         """
         x = sp.Symbol(x) if isinstance(x, str) else x
         return tail_series(ell, emm, self.circular_energy(x), order=self.order, x=x)
