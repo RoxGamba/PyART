@@ -81,6 +81,40 @@ def _resolve_symbol(var, expr=None):
     return matches[0] if matches else sp.symbols(var)
 
 
+def _unwrap(obj):
+    """Return the SymPy expression of a wrapper, a series or any other object.
+
+    Parameters
+    ----------
+    obj : object
+        :class:`AnalyticExpression`, :class:`TruncatedSeries`, or anything that
+        SymPy can convert.
+
+    Returns
+    -------
+    sympy.Expr
+        Unwrapped expression.
+    """
+    return sp.sympify(getattr(obj, "expr", obj))
+
+
+def _to_fraction(number):
+    """Convert a rational number to a fraction, which is faster to operate on.
+
+    Parameters
+    ----------
+    number : object
+        Python or SymPy number, or string.
+
+    Returns
+    -------
+    fractions.Fraction
+        The same number.
+    """
+    number = sp.Rational(number)
+    return Fraction(int(number.p), int(number.q))
+
+
 def _split_sign(coefficient):
     """Split a coefficient into a sign and a remainder, for display.
 
@@ -283,10 +317,9 @@ class TruncatedSeries:
         elements, ring = cls._to_ring(coefficients.values())
         powers = []
         for power in coefficients:
-            power = sp.sympify(power)
-            if not power.is_Rational:
+            if not sp.sympify(power).is_Rational:
                 raise ValueError("Only rational powers are supported.")
-            powers.append(Fraction(int(power.p), int(power.q)))
+            powers.append(_to_fraction(power))
         return cls(var, dict(zip(powers, elements)), ring, order)
 
     @staticmethod
@@ -334,8 +367,7 @@ class TruncatedSeries:
         sympy.Expr
             Coefficient, zero if there is no such term.
         """
-        power = sp.Rational(power)
-        power = Fraction(int(power.p), int(power.q))
+        power = _to_fraction(power)
         if power > self.order:
             raise ValueError(f"The series is only known through order {self.order}.")
         return self._to_expr(self._terms.get(power, self._ring.zero))
@@ -417,7 +449,7 @@ class TruncatedSeries:
         TruncatedSeries
             Series of infinite order.
         """
-        expr = sp.sympify(getattr(other, "expr", other))
+        expr = _unwrap(other)
         # Most operands are single terms, which do not need to be expanded
         coefficient, power = expr.as_independent(self.var, as_Add=False)
         base, exponent = power.as_base_exp()
@@ -468,7 +500,7 @@ class TruncatedSeries:
         TruncatedSeries
             Truncated series.
         """
-        order = min(self.order, Fraction(str(sp.Rational(order))))
+        order = min(self.order, _to_fraction(order))
         return TruncatedSeries(self.var, self._terms, self._ring, order)
 
     def __add__(self, other):
@@ -509,7 +541,7 @@ class TruncatedSeries:
     def __truediv__(self, other):
         if isinstance(other, TruncatedSeries):
             return self * other**-1
-        return self * (1 / sp.sympify(getattr(other, "expr", other)))
+        return self * (1 / _unwrap(other))
 
     def __rtruediv__(self, other):
         return self**-1 * other
@@ -598,8 +630,8 @@ class TruncatedSeries:
             return out
 
         start, lead, relative = self._normalized()
-        one = self._ring.one if relative._ring is self._ring else relative._ring.one
-        value = Fraction(int(exponent.p), int(exponent.q))
+        one = relative._ring.one
+        value = _to_fraction(exponent)
 
         def miller(c, k, out):
             """J.C.P. Miller's recurrence."""
@@ -1477,7 +1509,7 @@ class AnalyticExpression(object):
             coefficients = {0: self.expr}
         else:
             coefficients = self.series_coefficients(v, order)
-        order = inf if order is None else Fraction(str(sp.Rational(order)))
+        order = inf if order is None else _to_fraction(order)
         return TruncatedSeries.from_coefficients(coefficients, v, order)
 
     def series_to_latex(self, var, prefactor=1, simplify=sp.factor):
@@ -1512,7 +1544,7 @@ class AnalyticExpression(object):
         if self.expr is None:
             raise ValueError("No expression set")
         v = _resolve_symbol(var, self.expr)
-        prefactor = sp.sympify(getattr(prefactor, "expr", prefactor))
+        prefactor = _unwrap(prefactor)
         series = AnalyticExpression(sp.expand(self.expr / prefactor), var=v)
         coefficients = series.series_coefficients(v)
 

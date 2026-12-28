@@ -15,7 +15,7 @@ from functools import cached_property
 
 import sympy as sp
 
-from .expr import AnalyticExpression, TruncatedSeries, _resolve_symbol
+from .expr import AnalyticExpression, TruncatedSeries, _resolve_symbol, _unwrap
 
 
 def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
@@ -39,9 +39,7 @@ def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
     """
     if order not in range(5):
         raise ValueError("The ADM Hamiltonian is available for PN orders 0 to 4.")
-    p2, np2, u, nu = (
-        sp.Symbol(s) if isinstance(s, str) else s for s in (p2, np2, u, nu)
-    )
+    p2, np2, u, nu = map(_resolve_symbol, (p2, np2, u, nu))
     R, pi2 = sp.Rational, sp.pi**2
     newtonian = p2 / 2 - u
     first = (3 * nu - 1) * p2**2 / 8 - ((3 + nu) * p2 + nu * np2) * u / 2 + u**2 / 2
@@ -202,7 +200,7 @@ def nonlocal_coefficients(nu="nu", max_power=6):
     """
     if max_power < 4 or max_power % 2:
         raise ValueError("The highest power of p_r must be even, and at least 4.")
-    nu = sp.Symbol(nu) if isinstance(nu, str) else nu
+    nu = _resolve_symbol(nu)
     n, half = max_power, sp.Rational(1, 2)
 
     # Newtonian ellipse with a = 1, as a series in the eccentricity e. With E the
@@ -380,7 +378,7 @@ def newtonian_prefactor(ell, emm, x="x", nu="nu", delta="delta", include_delta=T
         Newtonian prefactor, without the phase factor :math:`e^{-i m \psi}`.
     """
     _check_mode(ell, emm)
-    x, nu, delta = (sp.Symbol(s) if isinstance(s, str) else s for s in (x, nu, delta))
+    x, nu, delta = map(_resolve_symbol, (x, nu, delta))
     parity = (ell + emm) % 2
     n = ell + parity
 
@@ -472,7 +470,7 @@ def tail_series(ell, emm, energy=0, order=3, x="x"):
     """
     _check_mode(ell, emm)
     order = _check_order(order)
-    energy = AnalyticExpression(getattr(energy, "expr", energy))
+    energy = AnalyticExpression(_unwrap(energy))
     x = _resolve_symbol(x, energy.expr)
 
     # z = -2 i khat, with khat = m Omega E
@@ -511,7 +509,7 @@ def _factor_series(factor, x, order):
     TruncatedSeries
         Expanded factor.
     """
-    factor = AnalyticExpression(getattr(factor, "expr", factor))
+    factor = AnalyticExpression(_unwrap(factor))
     try:
         series = factor.to_series(x)
     except ValueError:  # not a sum of powers of x
@@ -546,7 +544,7 @@ def _divide_mode(hlm, factors, order=3, x="x"):
         at the requested order, as it is then probably not known that far.
     """
     order = _check_order(order)
-    hlm = AnalyticExpression(getattr(hlm, "expr", hlm))
+    hlm = AnalyticExpression(_unwrap(hlm))
     x = _resolve_symbol(x, hlm.expr)
     known = hlm.expand().to_series(x)
     product = AnalyticExpression(1).to_series(x)
@@ -676,7 +674,7 @@ def _read_angle(chi, gamma, j, order):
         Coefficients of ``1/j``, ``1/j^2``, etc., and the symbol of the
         effective energy.
     """
-    chi = AnalyticExpression(getattr(chi, "expr", chi))
+    chi = AnalyticExpression(_unwrap(chi))
     gamma, j = _resolve_symbol(gamma, chi.expr), _resolve_symbol(j, chi.expr)
     known = {-power: c for power, c in chi.series_coefficients(j).items()}
     if any(power <= 0 for power in known):
@@ -718,7 +716,7 @@ class LEOB:
         u, gamma : str or sympy.Symbol, optional
             Inverse separation and effective energy.
         """
-        self.A = AnalyticExpression(getattr(potential, "expr", potential))
+        self.A = AnalyticExpression(_unwrap(potential))
         self.u = _resolve_symbol(u, self.A.expr)
         self.gamma = _resolve_symbol(gamma, self.A.expr)
 
@@ -743,7 +741,7 @@ class LEOB:
             Model whose potential reproduces the angle.
         """
         target, gamma = _read_angle(chi, gamma, j, order)
-        u = sp.Symbol(u) if isinstance(u, str) else u
+        u = _resolve_symbol(u)
         unknown = sp.Dummy("a")
         potential = sp.Integer(1)
         for n, value in enumerate(target, start=1):
@@ -788,7 +786,7 @@ class LEOB:
         AnalyticExpression
             Scattering angle.
         """
-        j = sp.Symbol(j) if isinstance(j, str) else j
+        j = _resolve_symbol(j)
         terms = [c / j**n for n, c in enumerate(self._angle(order), start=1)]
         return AnalyticExpression(sp.Add(*terms))
 
@@ -854,7 +852,7 @@ class EOB:
         The matching is only done when the coefficients are first needed. See
         the class for the description of the parameters.
         """
-        self.nu = sp.Symbol(nu) if isinstance(nu, str) else nu
+        self.nu = _resolve_symbol(nu)
         if not isinstance(order, int) or order < 0:
             raise ValueError("The PN order must be a non-negative integer.")
         self.order = order
@@ -1006,7 +1004,7 @@ class EOB:
         if any(name.endswith("_log") for name in self.coefficients):
             raise ValueError("Logarithms are not supported: use at most 3PN order.")
         order = self.order + 1 if order is None else order
-        gamma, j = (sp.Symbol(s) if isinstance(s, str) else s for s in (gamma, j))
+        gamma, j = map(_resolve_symbol, (gamma, j))
         L = sp.Dummy("L")
         angle = _angle_coefficients(self._mass_shell(order, L, gamma), L, gamma, order)
         return AnalyticExpression(sp.Add(*[c / j**n for n, c in enumerate(angle, 1)]))
@@ -1219,7 +1217,7 @@ class EOB:
         """
         if self.hamiltonian_adm is None:
             raise ValueError("Models without ADM input have no generating function.")
-        q, P2, nP = (sp.Symbol(s) if isinstance(s, str) else s for s in (q, P2, nP))
+        q, P2, nP = map(_resolve_symbol, (q, P2, nP))
         bracket = sp.Integer(1)
         for n in range(1, self.order + 1):
             for i, j, k in self._generating_terms(n):
@@ -1316,7 +1314,7 @@ class EOB:
         AnalyticExpression
             Non-geodesic term.
         """
-        u, p_r = (sp.Symbol(s) if isinstance(s, str) else s for s in (u, p_r))
+        u, p_r = map(_resolve_symbol, (u, p_r))
         expr = sp.Integer(0)
         terms = [t for n in range(3, self.order + 1) for t in self._q_terms(n)]
         if self.include_nonlocal:
@@ -1341,11 +1339,9 @@ class EOB:
         AnalyticExpression
             Unexpanded effective Hamiltonian.
         """
-        u, p_r, p_phi = (
-            sp.Symbol(s) if isinstance(s, str) else s for s in (u, p_r, p_phi)
-        )
-        A = sp.sympify(getattr(A, "expr", A)) if A is not None else self.A(u).expr
-        D = sp.sympify(getattr(D, "expr", D)) if D is not None else self.D(u).expr
+        u, p_r, p_phi = map(_resolve_symbol, (u, p_r, p_phi))
+        A = _unwrap(A) if A is not None else self.A(u).expr
+        D = _unwrap(D) if D is not None else self.D(u).expr
         bracket = 1 + p_phi**2 * u**2 + A / D * p_r**2 + self.Q(u, p_r).expr
         return AnalyticExpression(sp.sqrt(A * bracket))
 
@@ -1428,7 +1424,7 @@ class EOB:
         AnalyticExpression
             E - M in units of the total mass, as in PNPedia.
         """
-        x = sp.Symbol(x) if isinstance(x, str) else x
+        x = _resolve_symbol(x)
         energy, _, symbol = self._circular
         return (energy.subs(symbol, x) * self.nu).expand()
 
@@ -1445,7 +1441,7 @@ class EOB:
         AnalyticExpression
             J in units of the total mass squared, as in PNPedia.
         """
-        x = sp.Symbol(x) if isinstance(x, str) else x
+        x = _resolve_symbol(x)
         _, momentum, symbol = self._circular
         return (momentum.subs(symbol, x) * self.nu / sp.sqrt(x)).expand()
 
@@ -1494,7 +1490,7 @@ class EOB:
             \sqrt{x}`, if it is odd. PN expanded, through the order of the
             model.
         """
-        x = sp.Symbol(x) if isinstance(x, str) else x
+        x = _resolve_symbol(x)
         if (ell + emm) % 2:
             momentum = self.circular_angular_momentum(x).expr
             return AnalyticExpression(sp.expand(momentum * sp.sqrt(x) / self.nu))
@@ -1518,7 +1514,7 @@ class EOB:
         AnalyticExpression
             Complex series in ``x``, through the order of the model.
         """
-        x = sp.Symbol(x) if isinstance(x, str) else x
+        x = _resolve_symbol(x)
         return tail_series(ell, emm, self.circular_energy(x), order=self.order, x=x)
 
     def factorize_mode(
@@ -1565,7 +1561,7 @@ class EOB:
         order = self.order if order is None else order
         if order > self.order:
             raise ValueError(f"The model is only known through {self.order}PN order.")
-        expr = sp.sympify(getattr(hlm, "expr", hlm))
+        expr = _unwrap(hlm)
         if any(s.name == self.nu.name and s != self.nu for s in expr.free_symbols):
             raise ValueError(
                 f"The symbol '{self.nu}' of the mode and that of the model have "
@@ -1613,7 +1609,7 @@ class EOB:
         """
         order = self.order if order is None else order
         order = _check_order(order)
-        residual = AnalyticExpression(getattr(residual, "expr", residual))
+        residual = AnalyticExpression(_unwrap(residual))
         x = _resolve_symbol(x, residual.expr)
         residual = residual.to_series(x, order)
         lead = residual.coefficients.get(0, sp.Integer(0))
