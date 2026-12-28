@@ -182,6 +182,47 @@ def _get_x_power_range(expr, x_symbol=None):
         return p, p
 
 
+# Recurrences for power series, given as lists of coefficients of t^0, ..., t^n.
+# They only need sums and products, unlike general purpose expansions.
+
+
+def _series_mul(a, b):
+    """Product of two series of the same length."""
+    return [
+        sp.expand(sp.Add(*[a[i] * b[k - i] for i in range(k + 1)]))
+        for k in range(len(a))
+    ]
+
+
+def _series_pow(a, exponent):
+    """Power of a series that starts with 1 (J.C.P. Miller's recurrence)."""
+    out = [sp.Integer(1)]
+    for k in range(1, len(a)):
+        total = sp.Add(
+            *[(exponent * i - k + i) * a[i] * out[k - i] for i in range(1, k + 1)]
+        )
+        out.append(sp.expand(total / k))
+    return out
+
+
+def _series_exp(a):
+    """Exponential of a series without constant term."""
+    out = [sp.Integer(1)]
+    for k in range(1, len(a)):
+        total = sp.Add(*[i * a[i] * out[k - i] for i in range(1, k + 1)])
+        out.append(sp.expand(total / k))
+    return out
+
+
+def _series_log(a):
+    """Logarithm of a series that starts with 1."""
+    out = [sp.Integer(0)]
+    for k in range(1, len(a)):
+        total = sp.Add(*[i * out[i] * a[k - i] for i in range(1, k)])
+        out.append(sp.expand(a[k] - total / k))
+    return out
+
+
 class MathDispatcher:
     """Dispatch basic math operations to SymPy or NumPy.
 
@@ -843,6 +884,219 @@ class AnalyticExpression(object):
             raise ValueError("No expression set")
         return sp.latex(self.expr)
 
+    # ------------------------------------------------------------------
+    # Series
+    # ------------------------------------------------------------------
+    # Unlike `truncate`, which can expand any function, these methods combine
+    # expressions that are already series. They are much faster, and allow for
+    # fractional powers and for logarithms of the expansion variable.
+
+    def series_coefficients(self, var, order=None):
+        """Return the coefficients of a series, by power of ``var``.
+
+        Parameters
+        ----------
+        var : str or sympy.Symbol
+            Expansion variable.
+        order : object, optional
+            Highest power to keep. By default, all of them.
+
+        Returns
+        -------
+        dict[sympy.Rational, sympy.Expr]
+            Nonzero coefficients, in ascending order. They can contain
+            ``log(var)``.
+
+        Raises
+        ------
+        ValueError
+            If the expression is not a sum of powers of ``var``. In that case,
+            call :meth:`truncate` first.
+        """
+        if self.expr is None:
+            raise ValueError("No expression set")
+        v = _resolve_symbol(var, self.expr)
+        # Expand logarithms of products, such as log(16 x)
+        expr = self.expr.replace(
+            lambda e: isinstance(e, sp.log) and e.args[0] != v and e.has(v),
+            lambda e: sp.expand_log(e, force=True),
+        )
+        term_cache = AnalyticExpression(expr, var=v)._build_truncation_terms(v)
+        if term_cache is None:
+            raise ValueError(
+                f"The expression is not a series in '{v}'. Use `truncate` first."
+            )
+        terms, log_v = term_cache
+        collected = {}
+        for term, exponent in terms:
+            if order is None or exponent <= order:
+                collected.setdefault(exponent, []).append(term / v**exponent)
+        coefficients = {}
+        for exponent in sorted(collected):
+            coefficient = sp.expand(sp.Add(*collected[exponent]))
+            if coefficient != 0:
+                coefficients[exponent] = coefficient.subs(log_v, sp.log(v))
+        return coefficients
+
+    def _series_operation(self, var, order, operation, *others):
+        """Apply an operation on lists of coefficients to one or more series.
+
+        Parameters
+        ----------
+        var : str or sympy.Symbol
+            Expansion variable.
+        order : object
+            Highest power of ``var`` in the result.
+        operation : callable
+            Function of the coefficients of the series and of their leading
+            powers. It returns a leading power, a prefactor, and the function
+            to apply to the lists of coefficients relative to them.
+        *others : object
+            Other series.
+        """
+        v = _resolve_symbol(var, self.expr)
+        order = sp.sympify(order)
+        others = [AnalyticExpression(getattr(o, "expr", o)) for o in others]
+        series = [s.series_coefficients(v) for s in (self, *others)]
+        start, prefactor, function, series = operation(*series)
+        size = order - start
+        powers = {p for s in series for p in s if p <= size}
+        if not all(p.is_Rational for p in powers):
+            raise ValueError("Series with symbolic exponents are not supported.")
+        # Spacing of the powers of var
+        denominator = sp.ilcm(1, 1, *[p.q for p in powers])
+        step = sp.Rational(
+            sp.igcd(0, 0, *[p * denominator for p in powers]), denominator
+        )
+        step = step or sp.Integer(1)
+        if size < 0:
+            return AnalyticExpression(sp.Integer(0), var=v)
+        length = int(sp.floor(size / step)) + 1
+        lists = [
+            [s.get(k * step, sp.Integer(0)) for k in range(length)] for s in series
+        ]
+        terms = [
+            sp.expand(prefactor * c) * v ** (start + k * step)
+            for k, c in enumerate(function(*lists))
+        ]
+        return self._wrap_result(sp.Add(*terms))
+
+    def series_mul(self, other, var, order):
+        """Multiply two series, through the power ``order`` of ``var``.
+
+        Parameters
+        ----------
+        other : object
+            Another series in ``var``.
+        var : str or sympy.Symbol
+            Expansion variable.
+        order : object
+            Highest power of ``var`` in the result.
+
+        Returns
+        -------
+        AnalyticExpression
+            Truncated product.
+        """
+
+        def operation(a, b):
+            if not a or not b:
+                return sp.Integer(0), sp.Integer(0), _series_mul, (a, b)
+            leads = min(a), min(b)
+            shifted = [{p - q: c for p, c in s.items()} for s, q in zip((a, b), leads)]
+            return sum(leads), sp.Integer(1), _series_mul, shifted
+
+        return self._series_operation(var, order, operation, other)
+
+    def series_pow(self, exponent, var, order):
+        """Raise a series to any power, through the power ``order`` of ``var``.
+
+        Parameters
+        ----------
+        exponent : object
+            Rational exponent, possibly negative: ``series_pow(-1, ...)`` is
+            the inverse of the series.
+        var : str or sympy.Symbol
+            Expansion variable.
+        order : object
+            Highest power of ``var`` in the result.
+
+        Returns
+        -------
+        AnalyticExpression
+            Truncated power.
+        """
+        exponent = sp.sympify(exponent)
+
+        def operation(a):
+            if not a:
+                raise ValueError("The series vanishes.")
+            start = min(a)
+            lead = a[start]
+            relative = {p - start: sp.expand(sp.cancel(c / lead)) for p, c in a.items()}
+            return (
+                start * exponent,
+                lead**exponent,
+                lambda c: _series_pow(c, exponent),
+                (relative,),
+            )
+
+        return self._series_operation(var, order, operation)
+
+    def series_exp(self, var, order):
+        """Exponential of a series, through the power ``order`` of ``var``.
+
+        Parameters
+        ----------
+        var : str or sympy.Symbol
+            Expansion variable.
+        order : object
+            Highest power of ``var`` in the result.
+
+        Returns
+        -------
+        AnalyticExpression
+            Truncated exponential.
+        """
+
+        def operation(a):
+            if a and min(a) < 0:
+                raise ValueError("The series contains negative powers.")
+            prefactor = sp.exp(a.get(0, sp.Integer(0)))
+            a = {p: c for p, c in a.items() if p != 0}
+            return sp.Integer(0), prefactor, _series_exp, (a,)
+
+        return self._series_operation(var, order, operation)
+
+    def series_log(self, var, order):
+        """Logarithm of a series, through the power ``order`` of ``var``.
+
+        Parameters
+        ----------
+        var : str or sympy.Symbol
+            Expansion variable.
+        order : object
+            Highest power of ``var`` in the result.
+
+        Returns
+        -------
+        AnalyticExpression
+            Truncated logarithm.
+        """
+        v = _resolve_symbol(var, self.expr)
+        coefficients = self.series_coefficients(v)
+        if not coefficients:
+            raise ValueError("The series vanishes.")
+        start = min(coefficients)
+        lead = coefficients[start]
+
+        def operation(a):
+            a = {p - start: sp.expand(sp.cancel(c / lead)) for p, c in a.items()}
+            return sp.Integer(0), sp.Integer(1), _series_log, (a,)
+
+        leading = sp.log(lead) + start * sp.log(v)
+        return self._series_operation(v, order, operation) + leading
+
     def series_to_latex(self, var, prefactor=1, simplify=sp.factor):
         """Render a series as LaTeX, in ascending powers of ``var``.
 
@@ -877,22 +1131,11 @@ class AnalyticExpression(object):
         v = _resolve_symbol(var, self.expr)
         prefactor = sp.sympify(getattr(prefactor, "expr", prefactor))
         series = AnalyticExpression(sp.expand(self.expr / prefactor), var=v)
-        term_cache = series._build_truncation_terms(v)
-        if term_cache is None:
-            raise ValueError(
-                f"The expression is not a series in '{v}'. Use `truncate` first."
-            )
-
-        terms, log_v = term_cache
-        coefficients = {}
-        for term, exponent in terms:
-            coefficients[exponent] = (
-                coefficients.get(exponent, sp.Integer(0)) + term / v**exponent
-            )
+        coefficients = series.series_coefficients(v)
 
         pieces = []
         for exponent in sorted(coefficients):
-            coefficient = coefficients[exponent].subs(log_v, sp.log(v))
+            coefficient = coefficients[exponent]
             if simplify is not None:
                 coefficient = simplify(coefficient)
             if coefficient == 0:
@@ -953,11 +1196,20 @@ class AnalyticExpression(object):
         return self.expr
 
     def __getattr__(self, name):
+        # Special names must not be forwarded: with `__sympy__`, SymPy would
+        # take the wrapper for one of its own objects and not convert it
+        if name.startswith("__"):
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}'"
+            )
         if self.expr is not None and hasattr(self.expr, name):
             return getattr(self.expr, name)
         raise AttributeError(
             f"'{type(self).__name__}' object has no attribute '{name}'"
         )
+
+    def __neg__(self):
+        return AnalyticExpression(-self.expr)
 
     def __add__(self, other):
         other_expr = other.expr if isinstance(other, AnalyticExpression) else other

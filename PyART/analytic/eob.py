@@ -10,6 +10,7 @@ momenta in units of the reduced mass mu, angular momenta in units of M * mu,
 with G = c = 1.
 """
 
+import warnings
 from fractions import Fraction
 from functools import cached_property
 from math import comb, factorial
@@ -17,15 +18,6 @@ from math import comb, factorial
 import sympy as sp
 
 from .expr import AnalyticExpression, _resolve_symbol
-from .factorization import (
-    FACTORS,
-    _series_mul,
-    _series_pow,
-    effective_energy,
-    factorize_mode,
-    newtonian_prefactor,
-    tail_series,
-)
 
 
 def adm_hamiltonian(order=3, p2="p2", np2="np2", u="u", nu="nu"):
@@ -333,8 +325,9 @@ def nonlocal_coefficients(nu="nu", max_power=6):
     return out
 
 
-# PN series are lists of coefficients of 1/c^0, 1/c^2, ... Their coefficients
-# belong to a polynomial ring, which makes the matching very fast.
+# In the canonical transformation, the series in 1/c^2 are lists of coefficients
+# that belong to a polynomial ring in all the unknowns. This is much faster than
+# working with symbolic expressions.
 
 
 def _mul(a, b):
@@ -360,6 +353,267 @@ def _pow(a, exponent):
 def _shift(a, n=1):
     """Multiply a PN series by 1/c^(2 n), keeping its length."""
     return ([a[0] * 0] * n + a)[: len(a)]
+
+
+# ---------------------------------------------------------------------------
+# Factors of the circular waveform modes, arXiv:0811.2069:
+# h_lm = newtonian * source * tail * residual, with residual = f_lm e^(i delta_lm)
+# ---------------------------------------------------------------------------
+FACTORS = ("newtonian", "source", "tail")
+
+
+def effective_energy(energy, nu):
+    r"""Effective energy per unit reduced mass, from the EOB energy map.
+
+    Parameters
+    ----------
+    energy : object
+        Binding energy :math:`E - M` in units of the total mass, i.e. including
+        the overall factor :math:`\nu`.
+    nu : object
+        Symmetric mass ratio.
+
+    Returns
+    -------
+    object
+        :math:`1 + \hat E + \nu \hat E^2 / 2`, with
+        :math:`\hat E = (E - M)/\mu`.
+    """
+    e_hat = energy / nu
+    return 1 + e_hat + nu * e_hat**2 / 2
+
+
+def tail_factor(ell, emm, omega, energy=1, r0=2 / sp.sqrt(sp.E)):
+    r"""Tail factor :math:`T_{\ell m}`, Eq. (19) of arXiv:0811.2069.
+
+    Parameters
+    ----------
+    ell, emm : int
+        Mode indices.
+    omega : object
+        Orbital frequency in units of the total mass.
+    energy : object, optional
+        Total energy of the system in units of the total mass. Default is 1.
+    r0 : object, optional
+        Scale entering the phase. Default is :math:`2/\sqrt{e}`; the original
+        paper uses 2.
+
+    Returns
+    -------
+    sympy.Expr
+        Unexpanded, complex tail factor.
+    """
+    k = emm * sp.sympify(omega)
+    khat = k * sp.sympify(energy)
+    return (
+        sp.gamma(ell + 1 - 2 * sp.I * khat)
+        / sp.factorial(ell)
+        * sp.exp(sp.pi * khat)
+        * sp.exp(2 * sp.I * khat * sp.log(2 * k * r0))
+    )
+
+
+def tail_factor_squared(ell, emm, omega, energy=1):
+    r"""Squared modulus of the tail factor, :math:`|T_{\ell m}|^2`.
+
+    Unlike the modulus of :func:`tail_factor`, it contains elementary
+    functions only.
+
+    Parameters
+    ----------
+    ell, emm : int
+        Mode indices.
+    omega : object
+        Orbital frequency in units of the total mass.
+    energy : object, optional
+        Total energy of the system in units of the total mass. Default is 1.
+
+    Returns
+    -------
+    sympy.Expr
+        Unexpanded squared modulus.
+    """
+    khat = emm * sp.sympify(omega) * sp.sympify(energy)
+    z = 4 * sp.pi * khat
+    product = sp.prod([s**2 + 4 * khat**2 for s in range(1, ell + 1)])
+    return product * z / (1 - sp.exp(-z)) / sp.factorial(ell) ** 2
+
+
+def newtonian_prefactor(ell, emm, x="x", nu="nu", delta="delta", include_delta=True):
+    r"""Leading-order nonspinning mode, in the phase convention of PNPedia.
+
+    Parameters
+    ----------
+    ell, emm : int
+        Mode indices.
+    x, nu, delta : str or sympy.Symbol, optional
+        Frequency variable, symmetric mass ratio, and mass difference
+        :math:`(m_1 - m_2) / M`.
+    include_delta : bool, optional
+        If False, leave out the factor ``delta`` that appears when ``emm`` is
+        odd. This is useful with spins, as spin terms do not vanish for equal
+        masses. Default is True.
+
+    Returns
+    -------
+    AnalyticExpression
+        Newtonian prefactor, without the phase factor :math:`e^{-i m \psi}`.
+    """
+    _check_mode(ell, emm)
+    x, nu, delta = (sp.Symbol(s) if isinstance(s, str) else s for s in (x, nu, delta))
+    parity = (ell + emm) % 2
+    n = ell + parity
+
+    # X_1^(n - 1) + (-1)^n X_2^(n - 1), using delta^2 = 1 - 4 nu
+    d = sp.Dummy("d")
+    masses = sp.expand(((1 + d) / 2) ** (n - 1) + (-1) ** n * ((1 - d) / 2) ** (n - 1))
+    masses = sum(
+        c * (1 - 4 * nu) ** (k // 2) * (d if k % 2 else 1)
+        for (k,), c in sp.Poly(masses, d).terms()
+    )
+    masses = sp.factor(sp.expand(masses.subs(d, delta if include_delta else 1)))
+
+    double_factorial = sp.factorial2(2 * ell + 1)
+    if parity == 0:
+        number = (8 * sp.pi / double_factorial) * sp.sqrt(
+            sp.Rational((ell + 1) * (ell + 2), ell * (ell - 1))
+        )
+    else:
+        number = (-16 * sp.pi * sp.I / double_factorial) * sp.sqrt(
+            sp.Rational(
+                (2 * ell + 1) * (ell + 2) * (ell**2 - emm**2),
+                (2 * ell - 1) * (ell + 1) * ell * (ell - 1),
+            )
+        )
+    theta = sp.Symbol("theta", real=True)
+    harmonic = sp.Ynm(ell - parity, -emm, theta, 0).expand(func=True)
+    harmonic = sp.simplify(harmonic.subs(theta, sp.pi / 2))
+    phase = sp.expand((sp.I * emm) ** ell * (-1) ** (emm + 1))
+    prefactor = sp.simplify(phase * number * harmonic)
+    return AnalyticExpression(prefactor * nu * masses * x ** sp.Rational(n, 2))
+
+
+def _check_mode(ell, emm):
+    """Raise if the mode indices are not supported."""
+    if ell < 2 or not 0 < emm <= ell:
+        raise ValueError("Modes must have ell >= 2 and 0 < emm <= ell.")
+
+
+def _check_order(order):
+    """Raise if a PN order is not a non-negative multiple of 1/2."""
+    order = sp.sympify(order)
+    if not (2 * order).is_Integer or order < 0:
+        raise ValueError("The PN order must be a non-negative multiple of 1/2.")
+    return order
+
+
+def tail_series(ell, emm, energy=0, order=3, x="x"):
+    r"""PN expansion of the tail factor, for use with PN-expanded modes.
+
+    Unlike :func:`tail_factor`, it does not contain the logarithm of the
+    frequency. PN modes are given with respect to a phase that absorbs it,
+    :math:`\psi = \varphi - 2 E \Omega \ln(\Omega / \Omega_0)` with
+    :math:`\Omega_0 = e^{11/12 - \gamma_E} / (4 r_0)`. These logarithms, and the
+    scale :math:`r_0`, cancel with those of the tail factor.
+
+    Parameters
+    ----------
+    ell, emm : int
+        Mode indices.
+    energy : object, optional
+        Binding energy :math:`E - M` in units of the total mass, as a series
+        in ``x``.
+    order : int or sympy.Rational, optional
+        PN order. Default is 3.
+    x : str or sympy.Symbol, optional
+        Frequency variable.
+
+    Returns
+    -------
+    AnalyticExpression
+        Complex series in ``x``.
+    """
+    _check_mode(ell, emm)
+    order = _check_order(order)
+    energy = AnalyticExpression(getattr(energy, "expr", energy))
+    x = _resolve_symbol(x, energy.expr)
+
+    # z = -2 i khat, with khat = m Omega E
+    z = ((1 + energy) * -2 * sp.I * emm * x ** sp.Rational(3, 2)).expand()
+
+    # log[Gamma(ell + 1 + z) / Gamma(ell + 1)] = sum_k psi^(k - 1)(ell + 1) z^k / k!
+    linear = (
+        sp.harmonic(ell)
+        - sp.EulerGamma
+        + sp.pi * sp.I / 2
+        - (sp.Rational(11, 12) - sp.EulerGamma + sp.log(sp.Rational(emm, 2)))
+    )
+    exponent = z * linear
+    for k in range(2, int(2 * order) // 3 + 1):
+        polygamma = sp.zeta(k) - sp.harmonic(ell, k)
+        term = z.series_pow(k, x, order) * polygamma / k
+        exponent += term * sp.Integer(-1) ** k
+    return exponent.expand().series_exp(x, order)
+
+
+def _divide_mode(hlm, factors, order=3, x="x"):
+    r"""Divide a PN-expanded waveform mode by a set of factors.
+
+    Parameters
+    ----------
+    hlm : AnalyticExpression or sympy.Expr
+        PN-expanded mode, or a part of it (e.g. its tidal corrections), without
+        the phase factor :math:`e^{-i m \psi}` and in geometric units.
+    factors : sequence
+        Expressions to divide by. They can be exact functions of ``x`` or
+        series, but each must be a power of ``x`` times a series in
+        ``sqrt(x)``.
+    order : int or sympy.Rational, optional
+        PN order of the result, relative to the leading order of the product
+        of the factors. Default is 3.
+    x : str or sympy.Symbol, optional
+        PN expansion variable, :math:`x = (M\Omega)^{2/3}`.
+
+    Returns
+    -------
+    AnalyticExpression
+        Complex residual, expanded in ``x``. It cannot be more accurate than
+        the mode and the factors. A warning is issued if the mode has no terms
+        at the requested order, as it is then probably not known that far.
+    """
+    order = _check_order(order)
+    hlm = AnalyticExpression(getattr(hlm, "expr", hlm))
+    x = _resolve_symbol(x, hlm.expr)
+    factors = [AnalyticExpression(getattr(f, "expr", f)) for f in factors]
+    start = sum(min(f.series_coefficients(x), default=0) for f in factors)
+
+    known = hlm.series_coefficients(x)
+    if known and min(known) < start:
+        raise ValueError("The factors are of higher order than the mode.")
+    if known and max(known) < start + order:
+        warnings.warn(
+            f"The mode has no terms beyond relative {max(known) - start}PN order: "
+            "the residual is incomplete at higher orders, unless they vanish.",
+            stacklevel=2,
+        )
+
+    # Divide by the leading terms first, so that all series start from x^0
+    residual = hlm
+    for factor in factors:
+        lead = min(factor.series_coefficients(x), default=0)
+        inverse = (factor / x**lead).expand().series_pow(-1, x, order)
+        residual = (residual / x**lead).expand().series_mul(inverse, x, order)
+
+    # The mass ratio can appear in the denominator (e.g. 1 - 3 nu)
+    terms = []
+    for power, coefficient in residual.series_coefficients(x).items():
+        if sp.fraction(sp.together(coefficient))[1].free_symbols:
+            coefficient = sp.cancel(sp.together(coefficient))
+            numerator, denominator = sp.fraction(coefficient)
+            if not denominator.free_symbols:
+                coefficient = sp.expand(numerator / denominator)
+        terms.append(coefficient * x**power)
+    return AnalyticExpression(sp.Add(*terms), var=None if terms else x)
 
 
 class EOB:
@@ -715,57 +969,49 @@ class EOB:
 
     @cached_property
     def _circular(self):
-        """Coefficients, in powers of x, of (E - M) / mu and p_phi sqrt(x).
+        """Series in x of (E - M) / mu and p_phi sqrt(x), and the symbol x."""
+        n, half = self.order, sp.Rational(1, 2)
+        u, x = sp.Symbol("u", positive=True), sp.Symbol("x", positive=True)
 
-        The last item is the symbol that stands for log(x) in them.
-        """
-        # Series in u. A is known to one order more than what is needed for the
-        # angular momentum, and this is just enough for the energy.
-        n = self.order
-        # Logarithms appear at the last order only, where log(u) = log(x)
-        log_x = sp.Dummy("log_x")
-        a = [sp.Integer(1)]
-        a += [self._coefficient(f"a{k}", log_x) for k in range(1, n + 2)]
-        # p_phi^2 u = -A' / (2 A + u A')
-        dA = [k * a[k] for k in range(1, n + 2)]
-        dA[n] += self.coefficients.get(f"a{n + 1}_log", 0)
-        dA = [c / a[1] for c in dA]
-        denominator = [(2 + k) * a[k] / 2 for k in range(n + 1)]
-        j2u = [sp.expand(c) for c in _series_mul(dA, _series_pow(denominator, -1))]
+        # p_phi^2 u = -A' / (2 A + u A'). A is known to one order more than what
+        # is needed here, and this is just enough for the energy
+        A = self.A(u)
+        dA = A.diff(u)
+        denominator = (A + dA * u / 2).expand().series_pow(-1, u, n)
+        j2u = (dA / -2).expand().series_mul(denominator, u, n)
 
         # H_eff^2 = A (1 + p_phi^2 u^2), then the energy map
-        h_eff = _series_pow(_series_mul(a, [sp.Integer(1)] + j2u), sp.Rational(1, 2))
-        h2 = [sp.Integer(1)] + [2 * self.nu * c for c in h_eff[1:]]
-        h = _series_pow(h2, sp.Rational(1, 2))
-        energy = [c / self.nu for c in h]  # the constant term is not used
+        h_eff = A.series_mul((1 + j2u * u).expand(), u, n + 1)
+        h_eff = h_eff.series_pow(half, u, n + 1)
+        h = (1 + 2 * self.nu * (h_eff - 1)).expand().series_pow(half, u, n + 1)
+        energy = ((h - 1) / self.nu).expand()
 
         # Omega = A p_phi u^2 / (h H_eff), hence x / u = (...)^(1/3)
-        ratio = _series_mul(_series_mul(a[: n + 1], a[: n + 1]), j2u)
-        for factor in (h[: n + 1], h_eff[: n + 1]):
-            ratio = _series_mul(ratio, _series_pow(factor, -2))
-        ratio = _series_pow(ratio, sp.Rational(1, 3))
+        ratio = A.series_mul(A, u, n).series_mul(j2u, u, n)
+        for factor in (h, h_eff):
+            ratio = ratio.series_mul(factor.series_pow(-2, u, n), u, n)
+        ratio = ratio.series_pow(sp.Rational(1, 3), u, n)
 
-        def compose(coefficients, t):
-            """Series in x of sum_k c_k u^k, with u = x t(x)."""
-            out = [sp.Integer(0)] * (n + 1)
-            power = [sp.Integer(1)] + [sp.Integer(0)] * n
-            for k, c in enumerate(coefficients):
-                for i in range(n + 1 - k):
-                    out[i + k] += c * power[i]
-                power = _series_mul(power, t)
-            return [sp.expand(o) for o in out]
+        def compose(series, t, order):
+            """Series in x of a series in u, with u = x t(x).
+
+            Logarithms appear at the last order only, where log(u) = log(x).
+            """
+            out, power, last = AnalyticExpression(0), AnalyticExpression(1), 0
+            for k, c in series.series_coefficients(u, order).items():
+                for _ in range(last, int(k)):
+                    power = power.series_mul(t, x, n)
+                last = int(k)
+                out += (power * c.subs(sp.log(u), sp.log(x)) * x**k).expand()
+            return out.truncate(x, order)
 
         # Invert x = u ratio(u). Each iteration gains one order
-        t = [sp.Integer(1)] + [sp.Integer(0)] * n
+        t = AnalyticExpression(1)
         for _ in range(n):
-            t = _series_pow(compose(ratio, t), -1)
+            t = compose(ratio, t, n).series_pow(-1, x, n)
 
-        # Pull out one power of u, so that no order is lost
-        e_x = _series_mul(compose(energy[1:], t), t)
-        j_x = _series_pow(
-            _series_mul(compose(j2u, t), _series_pow(t, -1)), sp.Rational(1, 2)
-        )
-        return e_x, j_x, log_x
+        momentum = compose(j2u, t, n).series_mul(t.series_pow(-1, x, n), x, n)
+        return compose(energy, t, n + 1), momentum.series_pow(half, x, n), x
 
     def circular_energy(self, x="x"):
         r"""Binding energy along circular orbits, PN expanded.
@@ -781,9 +1027,8 @@ class EOB:
             E - M in units of the total mass, as in PNPedia.
         """
         x = sp.Symbol(x) if isinstance(x, str) else x
-        energy, _, log_x = self._circular
-        terms = [sp.expand(self.nu * c) * x ** (k + 1) for k, c in enumerate(energy)]
-        return AnalyticExpression(sp.Add(*terms).subs(log_x, sp.log(x)))
+        energy, _, symbol = self._circular
+        return (energy.subs(symbol, x) * self.nu).expand()
 
     def circular_angular_momentum(self, x="x"):
         r"""Orbital angular momentum along circular orbits, PN expanded.
@@ -799,16 +1044,21 @@ class EOB:
             J in units of the total mass squared, as in PNPedia.
         """
         x = sp.Symbol(x) if isinstance(x, str) else x
-        _, momentum, log_x = self._circular
-        terms = [
-            sp.expand(self.nu * c) * x ** sp.Rational(2 * k - 1, 2)
-            for k, c in enumerate(momentum)
-        ]
-        return AnalyticExpression(sp.Add(*terms).subs(log_x, sp.log(x)))
+        _, momentum, symbol = self._circular
+        return (momentum.subs(symbol, x) * self.nu / sp.sqrt(x)).expand()
 
     # ------------------------------------------------------------------
     # Waveform
     # ------------------------------------------------------------------
+    def newtonian(self, ell, emm, x="x", delta="delta", include_delta=True):
+        """Newtonian prefactor of a waveform mode along circular orbits.
+
+        See :func:`PyART.analytic.eob.newtonian_prefactor`.
+        """
+        return newtonian_prefactor(
+            ell, emm, x, nu=self.nu, delta=delta, include_delta=include_delta
+        )
+
     def source(self, ell, emm, x="x"):
         r"""Effective source of a waveform mode along circular orbits.
 
@@ -837,7 +1087,7 @@ class EOB:
     def tail(self, ell, emm, x="x"):
         """Tail factor along circular orbits, PN expanded.
 
-        See :func:`PyART.analytic.factorization.tail_series`.
+        See :func:`PyART.analytic.eob.tail_series`.
         """
         x = sp.Symbol(x) if isinstance(x, str) else x
         return tail_series(ell, emm, self.circular_energy(x), order=self.order, x=x)
@@ -848,8 +1098,7 @@ class EOB:
         r"""Divide a circular waveform mode by its known factors.
 
         Nothing is assumed on the resummation of the result, whose amplitude
-        and phase can be obtained with
-        :func:`PyART.analytic.factorization.amplitude_and_phase`.
+        and phase can be obtained with :meth:`amplitude_and_phase`.
 
         Parameters
         ----------
@@ -865,8 +1114,9 @@ class EOB:
             Expansion variable of the mode.
         remove : sequence, optional
             What to divide by: any of ``"newtonian"``, ``"source"`` and
-            ``"tail"`` (by default, all of them), or explicit expressions, for
-            instance a source that includes the spins.
+            ``"tail"`` (by default, all of them), as given by the methods with
+            the same names, or explicit expressions, for instance a source that
+            includes the spins.
         include_delta : bool, optional
             Whether the Newtonian prefactor of the modes with odd ``emm``
             contains the mass difference ``delta``. Use False with spins, to
@@ -880,7 +1130,7 @@ class EOB:
         Examples
         --------
         >>> residual = eob.factorize_mode(2, 2, h22, order=3)
-        >>> f22, delta22 = amplitude_and_phase(residual, order=3)
+        >>> f22, delta22 = eob.amplitude_and_phase(residual, order=3)
         >>> rho22 = (f22 ** sp.Rational(1, 2)).truncate("x", 3)
         """
         order = self.order if order is None else order
@@ -894,13 +1144,8 @@ class EOB:
             )
         x = _resolve_symbol(x, expr)
         known = {
-            "newtonian": lambda: newtonian_prefactor(
-                ell,
-                emm,
-                x,
-                nu=self.nu,
-                delta=_resolve_symbol("delta", expr),
-                include_delta=include_delta,
+            "newtonian": lambda: self.newtonian(
+                ell, emm, x, _resolve_symbol("delta", expr), include_delta
             ),
             "source": lambda: self.source(ell, emm, x),
             "tail": lambda: self.tail(ell, emm, x),
@@ -912,4 +1157,42 @@ class EOB:
                     raise ValueError(f"Unknown factor '{item}'; use {FACTORS}.")
                 item = known[item]()
             factors.append(item)
-        return factorize_mode(expr, factors, order=order, x=x)
+        return _divide_mode(expr, factors, order=order, x=x)
+
+    def amplitude_and_phase(self, residual, order=None, x="x"):
+        r"""Split the result of :meth:`factorize_mode` into amplitude and phase.
+
+        All symbols are assumed to be real. The amplitude can then be resummed
+        as needed: ``(f ** Rational(1, ell)).truncate(x, order)`` gives
+        :math:`\rho_{\ell m}`.
+
+        Parameters
+        ----------
+        residual : AnalyticExpression or sympy.Expr
+            Residual of a mode.
+        order : int or sympy.Rational, optional
+            PN order, which should not exceed that of the residual. By default,
+            that of the model.
+        x : str or sympy.Symbol, optional
+            Expansion variable of the residual.
+
+        Returns
+        -------
+        tuple[AnalyticExpression, AnalyticExpression]
+            :math:`f_{\ell m}` and :math:`\delta_{\ell m}`, such that the
+            residual is :math:`f_{\ell m} e^{i\delta_{\ell m}}`.
+        """
+        order = self.order if order is None else order
+        order = _check_order(order)
+        residual = AnalyticExpression(getattr(residual, "expr", residual))
+        x = _resolve_symbol(x, residual.expr)
+        coefficients = residual.series_coefficients(x)
+        lead = coefficients.get(0, sp.Integer(0))
+        if min(coefficients, default=0) < 0 or lead == 0 or lead.has(sp.I):
+            raise ValueError(
+                "The leading term of the residual must be real and nonzero."
+            )
+        logarithm = (residual / lead).expand().series_log(x, order).expand()
+        real = logarithm.subs(sp.I, 0)
+        phase = ((logarithm - real) / sp.I).expand()
+        return (real.series_exp(x, order) * lead).expand(), phase

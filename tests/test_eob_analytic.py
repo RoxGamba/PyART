@@ -11,15 +11,18 @@ from PyART.analytic import (
     EOB,
     CoordsChange,
     PNPedia,
-    amplitude_and_phase,
+)
+from PyART.analytic.eob import (
+    FACTORS,
+    _divide_mode,
+    adm_hamiltonian,
+    nonlocal_coefficients,
     effective_energy,
-    factorize_mode,
     newtonian_prefactor,
     tail_factor,
     tail_factor_squared,
     tail_series,
 )
-from PyART.analytic.eob import adm_hamiltonian, nonlocal_coefficients
 
 R = sp.Rational
 nu, x, u = sp.symbols("nu x u")
@@ -346,7 +349,7 @@ def test_factorized_modes(eob_4pn, pnpedia):
         residual = eob_4pn.factorize_mode(
             ell, emm, get_mode(pnpedia, ell, emm), order=order
         )
-        got_f, got_phase = amplitude_and_phase(residual, order=order)
+        got_f, got_phase = eob_4pn.amplitude_and_phase(residual, order=order)
         expected = 1 + sum(c * x ** (k + 1) for k, c in enumerate(amplitude))
         assert is_zero(got_f.expr - expected), (ell, emm)
 
@@ -362,9 +365,18 @@ def test_factorized_modes(eob_4pn, pnpedia):
         assert is_zero(got_phase.expr - expected), (ell, emm)
 
 
+def test_factor_methods_match_factorize_mode(eob, pnpedia):
+    """The methods named as the factors give what factorize_mode divides by."""
+    for ell, emm in ((2, 2), (2, 1)):
+        hlm = get_mode(pnpedia, ell, emm)
+        factors = [getattr(eob, name)(ell, emm) for name in FACTORS]
+        explicit = eob.factorize_mode(ell, emm, hlm, remove=factors)
+        assert is_zero(explicit.expr - eob.factorize_mode(ell, emm, hlm).expr)
+
+
 def test_rho22_from_residual(eob, pnpedia):
     residual = eob.factorize_mode(2, 2, get_mode(pnpedia, 2, 2), order=2)
-    f22, _ = amplitude_and_phase(residual, order=2)
+    f22, _ = eob.amplitude_and_phase(residual)
     rho22 = AnalyticExpression(f22.expr ** R(1, 2)).truncate("x", 2)
     expected = 1 + (R(55, 84) * nu - R(43, 42)) * x
     expected += (R(19583, 42336) * nu**2 - R(33025, 21168) * nu) * x**2
@@ -440,17 +452,17 @@ def test_factorize_mode_with_renamed_symbols(pnpedia):
 
 def test_factorization_validation(eob):
     with pytest.warns(UserWarning, match="beyond relative 1PN order"):
-        factorize_mode(nu * x * (1 + x), [nu * x], order=2)
+        _divide_mode(nu * x * (1 + x), [nu * x], order=2)
     with pytest.raises(ValueError, match="higher order than the mode"):
-        factorize_mode(nu * x * (1 + x), [nu * x**2], order=1)
+        _divide_mode(nu * x * (1 + x), [nu * x**2], order=1)
     with pytest.raises(ValueError, match="multiple of 1/2"):
-        factorize_mode(nu * x * (1 + x), [nu * x], order=R(1, 3))
+        _divide_mode(nu * x * (1 + x), [nu * x], order=R(1, 3))
     with pytest.raises(ValueError, match="0 < emm <= ell"):
         newtonian_prefactor(2, 0)
     with pytest.raises(ValueError, match="only known through 3PN"):
         eob.factorize_mode(2, 2, nu * x, order=4)
     with pytest.raises(ValueError, match="real and nonzero"):
-        amplitude_and_phase(sp.I * (1 + x), order=1)
+        EOB(order=1).amplitude_and_phase(sp.I * (1 + x), order=1)
 
 
 def test_tail_series_agrees_with_exact_tail():

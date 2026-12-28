@@ -251,3 +251,51 @@ def test_analytic_expression_series_to_latex():
     assert unsimplified.series_to_latex("x", simplify=None).startswith("1 ")
     with pytest.raises(ValueError, match="truncate"):
         AnalyticExpression(sp.sqrt(1 + x)).series_to_latex("x")
+
+
+def test_sympy_functions_accept_the_wrapper():
+    x = sp.Symbol("x", positive=True)
+    wrapped = AnalyticExpression(1 + x)
+    assert sp.sqrt(wrapped) == sp.sqrt(1 + x)
+    assert sp.exp(wrapped) == sp.exp(1 + x)
+    assert x * wrapped == x * (1 + x)
+    negative = -wrapped
+    assert isinstance(negative, AnalyticExpression)
+    assert negative.expr == -1 - x
+
+
+def test_series_operations():
+    x, a = sp.symbols("x a")
+    half = sp.Rational(1, 2)
+    first = AnalyticExpression(2 * x + a * x ** (5 * half) + x**3 * sp.log(x))
+    second = AnalyticExpression(1 - 3 * sp.sqrt(x) + sp.pi * x)
+
+    def through(expr, order):
+        terms = sp.Add.make_args(sp.expand(expr))
+        return sum(t for t in terms if t.as_powers_dict()[x] <= order)
+
+    assert first.series_coefficients("x") == {1: 2, 5 * half: a, 3: sp.log(x)}
+    assert first.series_coefficients("x", order=1) == {1: 2}
+    product = first.series_mul(second, "x", 3)
+    assert sp.expand(product.expr - through(first.expr * second.expr, 3)) == 0
+
+    # Inverse and roots, with a leading power
+    inverse = first.series_pow(-1, "x", 1)
+    assert sp.expand(inverse.series_mul(first, "x", 2).expr) == 1
+    root = first.series_pow(half, "x", 2 + half)
+    assert sp.expand(root.series_mul(root, "x", 3).expr - first.expr) == 0
+
+    # Exponential and logarithm, against SymPy
+    v = sp.Symbol("v", positive=True)
+    in_v = second.expr.subs(x, v**2)
+    for method, function in (("series_exp", sp.exp), ("series_log", sp.log)):
+        got = getattr(second, method)("x", 2).expr.subs(x, v**2)
+        expected = function(in_v).series(v, 0, 5).removeO()
+        assert sp.simplify(sp.expand(got - expected)) == 0
+    logarithm = (first / x).expand().series_log("x", 2)
+    assert sp.expand(logarithm.series_exp("x", 2).expr.expand() - first.expr / x) == 0
+
+    with pytest.raises(ValueError, match="truncate"):
+        AnalyticExpression(sp.sqrt(1 + x)).series_pow(2, "x", 2)
+    with pytest.raises(ValueError, match="vanishes"):
+        AnalyticExpression(0, var=x).series_pow(-1, "x", 2)

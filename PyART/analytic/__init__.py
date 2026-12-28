@@ -1,15 +1,6 @@
 from .expr import AnalyticExpression
 from .analytic_catalog import AnalyticCatalog
 from .eob import EOB, adm_hamiltonian, nonlocal_coefficients
-from .factorization import (
-    amplitude_and_phase,
-    effective_energy,
-    factorize_mode,
-    newtonian_prefactor,
-    tail_factor,
-    tail_factor_squared,
-    tail_series,
-)
 from .bhpt_pnsf import BHPTEntry, BHPTPN
 from .mathematica_parser import MathematicaParser, ParsedMathematicaSource
 from .pnpedia import PNPedia, PNPediaEntry
@@ -21,13 +12,6 @@ __all__ = [
     "EOB",
     "adm_hamiltonian",
     "nonlocal_coefficients",
-    "amplitude_and_phase",
-    "effective_energy",
-    "factorize_mode",
-    "newtonian_prefactor",
-    "tail_factor",
-    "tail_factor_squared",
-    "tail_series",
     "BHPTEntry",
     "BHPTPN",
     "MathematicaParser",
